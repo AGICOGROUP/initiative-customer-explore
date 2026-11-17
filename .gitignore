@@ -1,2 +1,13 @@
 # Local snapshot archives; project source documents are versioned directly.
 /backups/
+node_modules/
+.next/
+.npm-cache/
+data/
+.env
+.env.local
+reports/private/
+*.log
+next-env.d.ts
+*.tsbuildinfo
+reports/*.png
