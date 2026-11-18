@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string"
+    },
+    "aliases": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "country": {
+      "type": "string"
+    },
+    "city": {
+      "type": "string"
+    },
+    "website": {
+      "type": "string"
+    },
+    "identityEvidence": {
+      "type": "string"
+    },
+    "business": {
+      "type": "string"
+    },
+    "fit": {
+      "type": "string"
+    },
+    "match": {
+      "type": "string",
+      "enum": [
+        "matched",
+        "pending",
+        "excluded"
+      ]
+    },
+    "depth": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "incomplete"
+      ]
+    },
+    "addresses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "sourceUrl": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "address",
+          "sourceUrl"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "contacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "person",
+              "department",
+              "general"
+            ]
+          },
+          "sourceUrl": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "role",
+          "channel",
+          "kind",
+          "sourceUrl",
+          "status"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "size": {
+      "type": "string"
+    },
+    "activity": {
+      "type": "string"
+    },
+    "lastActivityDate": {
+      "type": "string"
+    },
+    "procurementRole": {
+      "type": "string"
+    },
+    "opportunity": {
+      "type": "string"
+    },
+    "score": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "grade": {
+      "type": "string",
+      "enum": [
+        "优先开发",
+        "常规开发",
+        "观察",
+        "待评估"
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "suggestion": {
+      "type": "string"
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "主体与地点",
+              "业务与设备场景",
+              "体量与设施",
+              "相关业务活跃",
+              "项目与采购角色",
+              "联系渠道"
+            ]
+          },
+          "claim": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fact",
+              "inference"
+            ]
+          },
+          "sourceUrl": {
+            "type": "string"
+          },
+          "quote": {
+            "type": "string"
+          },
+          "eventDate": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "claim",
+          "kind",
+          "sourceUrl",
+          "quote",
+          "eventDate"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "主体与地点",
+              "业务与设备场景",
+              "体量与设施",
+              "相关业务活跃",
+              "项目与采购角色",
+              "联系渠道"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "未调查",
+              "已查未找到",
+              "来源受限",
+              "信息冲突",
+              "待更新"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "category",
+          "status",
+          "detail",
+          "attempts"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "name",
+    "aliases",
+    "country",
+    "city",
+    "website",
+    "identityEvidence",
+    "business",
+    "fit",
+    "match",
+    "depth",
+    "addresses",
+    "contacts",
+    "size",
+    "activity",
+    "lastActivityDate",
+    "procurementRole",
+    "opportunity",
+    "score",
+    "grade",
+    "reasons",
+    "tags",
+    "suggestion",
+    "facts",
+    "gaps"
+  ],
+  "additionalProperties": false
+}

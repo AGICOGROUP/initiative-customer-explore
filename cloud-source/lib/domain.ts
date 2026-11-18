@@ -1,0 +1,121 @@
+import { z } from "zod";
+
+export const inputSchema = z.object({
+  country: z.string().trim().min(2).max(180),
+  type: z.string().trim().min(2).max(300),
+  product: z.string().trim().min(2).max(500),
+  notes: z.string().max(3000).default(""),
+  mode: z.enum(["discover", "refresh"]).default("discover"),
+  target: z.number().int().min(1).max(30).default(3),
+  minutes: z.number().int().min(2).max(60).default(15),
+});
+export type ResearchInput = z.infer<typeof inputSchema>;
+const text = z.string();
+export const categories = [
+  "主体与地点",
+  "业务与设备场景",
+  "体量与设施",
+  "相关业务活跃",
+  "项目与采购角色",
+  "联系渠道",
+] as const;
+export const dossierSchema = z.object({
+  name: text,
+  aliases: z.array(text),
+  country: text,
+  city: text,
+  website: text,
+  identityEvidence: text,
+  business: text,
+  fit: text,
+  match: z.enum(["matched", "pending", "excluded"]),
+  depth: z.enum(["complete", "incomplete"]),
+  addresses: z.array(z.object({ type: text, address: text, sourceUrl: text })),
+  contacts: z.array(
+    z.object({
+      name: text,
+      role: text,
+      channel: text,
+      kind: z.enum(["person", "department", "general"]),
+      sourceUrl: text,
+      status: text,
+    }),
+  ),
+  size: text,
+  activity: text,
+  lastActivityDate: text,
+  procurementRole: text,
+  opportunity: text,
+  score: z.number().int().min(0).max(9).nullable(),
+  grade: z.enum(["优先开发", "常规开发", "观察", "待评估"]),
+  reasons: z.array(text),
+  tags: z.array(text),
+  suggestion: text,
+  facts: z.array(
+    z.object({
+      category: z.enum(categories),
+      claim: text,
+      kind: z.enum(["fact", "inference"]),
+      sourceUrl: text,
+      quote: text,
+      eventDate: text,
+    }),
+  ),
+  gaps: z.array(
+    z.object({
+      category: z.enum(categories),
+      status: z.enum([
+        "未调查",
+        "已查未找到",
+        "来源受限",
+        "信息冲突",
+        "待更新",
+      ]),
+      detail: text,
+      attempts: z.array(text),
+    }),
+  ),
+});
+export type Dossier = z.infer<typeof dossierSchema>;
+export function prepareDossier(value: unknown) {
+  const d = dossierSchema.parse(value);
+  for (const category of categories) {
+    if (
+      !d.facts.some((f) => f.category === category) &&
+      !d.gaps.some((g) => g.category === category)
+    )
+      d.gaps.push({
+        category,
+        status: "未调查",
+        detail: "执行结果缺少该类调查记录",
+        attempts: [],
+      });
+  }
+  if (d.gaps.some((g) => g.status === "未调查")) d.depth = "incomplete";
+  return d;
+}
+export const discoverySchema = z.object({
+  candidates: z.array(z.object({ name: text, website: text, reason: text })),
+  queries: z.array(text),
+  coverage: text,
+  nextSteps: z.array(text),
+});
+export function validateDossier(value: unknown) {
+  const d = dossierSchema.parse(value);
+  if (!d.name.trim() || !d.identityEvidence.trim())
+    throw Error("企业身份依据缺失");
+  for (const f of d.facts) {
+    if (f.kind === "fact" && (!f.sourceUrl || !f.quote))
+      throw Error("事实缺少来源或摘录");
+  }
+  if (d.depth === "complete" && d.gaps.some((g) => g.status === "未调查"))
+    throw Error("未调查的关键字段不能标记深查完成");
+  if (d.score !== null && !d.reasons.length) throw Error("评分缺少理由");
+  for (const c of d.contacts) if (!c.sourceUrl) throw Error("联系方式缺少出处");
+  return d;
+}
+export function csvCell(value: unknown) {
+  let s = String(value ?? "");
+  if (/^[\s]*[=+@-]/.test(s)) s = "'" + s;
+  return '"' + s.replaceAll('"', '""') + '"';
+}

@@ -11,3 +11,4 @@ reports/private/
 next-env.d.ts
 *.tsbuildinfo
 reports/*.png
+/cloud-site/
