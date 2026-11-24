@@ -9,13 +9,16 @@
     "build": "next build",
     "check": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "probe": "tsx scripts/probe.ts"
+    "research": "tsx scripts/research.ts",
+    "probe": "tsx scripts/probe.ts",
+    "runner": "tsx scripts/supervise-runner.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.5.16",
     "cheerio": "^1.2.0",
     "dotenv": "^18.0.10",
     "next": "^16.4.6",
+    "pdfjs-dist": "6.5.438",
     "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

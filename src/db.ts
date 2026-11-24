@@ -46,6 +46,26 @@ export async function migrate(db: DB) {
     `CREATE TABLE IF NOT EXISTS sources(id text PRIMARY KEY,run_id text REFERENCES runs(id),url text NOT NULL,title text,excerpt text,hash text,status text NOT NULL,fetched_at timestamptz NOT NULL DEFAULT now())`,
     `CREATE TABLE IF NOT EXISTS search_scopes(id text PRIMARY KEY, input jsonb NOT NULL, discovery jsonb NOT NULL, last_run_id text REFERENCES runs(id), updated_at timestamptz NOT NULL DEFAULT now())`,
     `CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id)`,
+    `CREATE TABLE IF NOT EXISTS research_candidates(
+      run_id text NOT NULL REFERENCES runs(id), name text NOT NULL,
+      website text NOT NULL DEFAULT '', reason text NOT NULL DEFAULT '',
+      discovered_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(run_id,name)
+    )`,
   ];
   for (const s of sql) await db.query(s);
+  await archiveResearchCandidates(db);
+}
+
+export async function archiveResearchCandidates(db: DB, runId?: string) {
+  await db.query(
+    `INSERT INTO research_candidates(run_id,name,website,reason,discovered_at)
+     SELECT r.id, btrim(c->>'name'), COALESCE(c->>'website',''), COALESCE(c->>'reason',''), r.updated_at
+     FROM runs r CROSS JOIN LATERAL jsonb_array_elements(
+       CASE WHEN jsonb_typeof(r.checkpoint->'discovery'->'candidates')='array'
+            THEN r.checkpoint->'discovery'->'candidates' ELSE '[]'::jsonb END
+     ) c
+     WHERE ($1::text IS NULL OR r.id=$1) AND btrim(c->>'name')<>''
+     ON CONFLICT(run_id,name) DO NOTHING`,
+    [runId ?? null],
+  );
 }

@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { readFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
-import { openDB, migrate } from "../src/db";
+import { archiveResearchCandidates, openDB, migrate } from "../src/db";
 const [file, destination] = process.argv.slice(2);
 if (
   !file ||
@@ -28,6 +28,7 @@ try {
     "events",
     "sources",
     "search_scopes",
+    "research_candidates",
   ]) {
     for (const row of archive.tables[table] || []) {
       const cols = Object.keys(row);
@@ -42,6 +43,7 @@ try {
       );
     }
   }
+  await archiveResearchCandidates(db);
   await db.query(
     "SELECT setval(pg_get_serial_sequence('events','id'),COALESCE((SELECT max(id) FROM events),1),true)",
   );

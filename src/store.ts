@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from "node:crypto";
-import type { DB } from "./db";
+import { archiveResearchCandidates, type DB } from "./db";
 import { inputSchema, validateDossier, type Dossier } from "./domain";
 const normalized = (s: string) =>
   s
@@ -21,6 +21,8 @@ for (let a = 65; a <= 90; a++)
       } catch {}
   }
 const region = (s: string) => regionAliases.get(normalized(s)) || normalized(s);
+const cleanEventText = (value: string) =>
+  value.replaceAll("\0", "").toWellFormed();
 const hostname = (s: string) => {
   try {
     return new URL(s).hostname.replace(/^www\./, "").toLowerCase();
@@ -29,6 +31,8 @@ const hostname = (s: string) => {
   }
 };
 export class Store {
+  private pendingSubmissions = Promise.resolve();
+
   constructor(public db: DB) {}
   async event(
     id: string,
@@ -38,7 +42,14 @@ export class Store {
   ) {
     await this.db.query(
       "INSERT INTO events(run_id,kind,message,payload) VALUES($1,$2,$3,$4)",
-      [id, kind, message, JSON.stringify(payload)],
+      [
+        id,
+        kind,
+        cleanEventText(message),
+        JSON.stringify(payload, (_, value) =>
+          typeof value === "string" ? cleanEventText(value) : value,
+        ),
+      ],
     );
   }
   async create(key: string, value: unknown, parent: string | null = null) {
@@ -62,6 +73,24 @@ export class Store {
       if (!same) throw Error("同一提交标识不能用于不同条件");
     }
     return r.rows[0];
+  }
+  submitRun(key: string, value: unknown, parentId: string | null = null) {
+    if (typeof key !== "string" || key.length < 8 || key.length > 100)
+      throw Error("提交标识无效");
+    const submission = this.pendingSubmissions.then(async () => {
+      const existing = await this.db.query<any>(
+        `SELECT * FROM runs
+         WHERE status IN ('queued','running')
+         ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, created_at
+         LIMIT 1`,
+      );
+      return existing.rows[0] ?? this.create(key, value, parentId);
+    });
+    this.pendingSubmissions = submission.then(
+      () => {},
+      () => {},
+    );
+    return submission;
   }
   async listRuns() {
     return (
@@ -100,6 +129,7 @@ export class Store {
       "UPDATE runs SET checkpoint=$2,updated_at=now() WHERE id=$1",
       [id, JSON.stringify(data)],
     );
+    await archiveResearchCandidates(this.db, id);
   }
   async cards(runId?: string) {
     return (
@@ -146,6 +176,7 @@ export class Store {
     );
     await this.event(id, "customer", `保存客户：${d.name}`, {
       companyId: result.rows[0].company_id,
+      depth: d.depth,
     });
     return result.rows[0];
   }

@@ -1,19 +1,53 @@
 import "dotenv/config";
 import http from "node:http";
 import next from "next";
-import { randomBytes, createHmac, timingSafeEqual } from "node:crypto";
+import {
+  randomBytes,
+  createHmac,
+  createHash,
+  timingSafeEqual,
+} from "node:crypto";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
+import { networkInterfaces } from "node:os";
 import { openDB, migrate } from "./db";
 import { Store } from "./store";
 import { Worker } from "./worker";
 import { csvCell } from "./domain";
+import { codexThread } from "./agent";
+import { RemoteRuns, remoteEvent, remoteResult } from "./remote-runs";
+import { customerGrade } from "./customer-grade";
 
 const port = Number(process.env.PORT || 3100);
-const db = await openDB();
+const host = process.env.AGICO_LAN_HOST?.trim() || "127.0.0.1";
+const onLan = host !== "127.0.0.1";
+const remoteMode = process.env.AGICO_WEB_MODE === "remote";
+const runnerToken = process.env.AGICO_RUNNER_TOKEN || "";
+if (remoteMode && runnerToken.length < 32)
+  throw Error("远程工作台需要至少 32 字符的 AGICO_RUNNER_TOKEN");
+const thread = remoteMode ? undefined : codexThread();
+if (onLan) {
+  const iface = Object.values(networkInterfaces())
+    .flat()
+    .find(
+      (entry) =>
+        entry?.family === "IPv4" && !entry.internal && entry.address === host,
+    );
+  if (!iface || !/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(host))
+    throw Error("AGICO_LAN_HOST 必须是本机网卡的私有 IPv4 地址");
+  if (!remoteMode && !thread)
+    throw Error("局域网试用须设置 AGICO_CODEX_THREAD_ID");
+}
+const address = `http://${host}:${port}`;
+const db = await openDB(
+  process.env.DATABASE_URL || (remoteMode ? "data/web-queue" : undefined),
+);
 await migrate(db);
 const store = new Store(db);
-const worker = new Worker(store);
+const remote = remoteMode ? new RemoteRuns(db) : undefined;
+if (remote) await remote.migrate();
+const worker = remote ? undefined : new Worker(store);
+const cardsFor = (id?: string) => (remote ? remote.cards(id) : store.cards(id));
 await mkdir("data", { recursive: true });
 let secret = process.env.SESSION_SECRET;
 if (!secret) {
@@ -49,31 +83,40 @@ function role(req: http.IncomingMessage) {
     return "";
   }
 }
-async function body(req: http.IncomingMessage) {
-  let raw = "";
+async function body(req: http.IncomingMessage, limit = 20_000) {
+  const chunks: Buffer[] = [];
+  let size = 0;
   for await (const part of req) {
-    raw += part;
-    if (raw.length > 20000) throw Error("请求过大");
+    size += part.length;
+    if (size > limit) throw Error("请求过大");
+    chunks.push(part);
   }
-  return JSON.parse(raw || "{}");
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
 }
 const app = next({
   dev: !process.argv.includes("--production"),
   port,
-  hostname: "127.0.0.1",
+  hostname: host,
 });
 await app.prepare();
 const handle = app.getRequestHandler();
 // 本地模式只有本进程拥有嵌入式数据库；恢复保留的步骤，不把中断报为成功。
-await db.query(
-  "UPDATE runs SET status='queued',stage='从检查点恢复' WHERE status='running'",
-);
-const interval = setInterval(
-  () => worker.tick().catch((e) => console.error("worker:", String(e))),
-  1500,
-);
+if (worker)
+  await db.query(
+    "UPDATE runs SET status='queued',stage='从检查点恢复' WHERE status='running'",
+  );
+const interval =
+  worker &&
+  setInterval(
+    () => worker.tick().catch((e) => console.error("worker:", String(e))),
+    1500,
+  );
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+  if (onLan && !remote && req.headers.host !== `${host}:${port}`) {
+    res.writeHead(403).end();
+    return;
+  }
+  const url = new URL(req.url || "/", address);
   if (!url.pathname.startsWith("/api/")) return handle(req, res);
   const send = (data: unknown, status = 200) => {
     res.writeHead(status, {
@@ -83,6 +126,45 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify(data));
   };
   try {
+    if (url.pathname.startsWith("/api/runner/")) {
+      if (!remote) return send({ error: "接口不存在" }, 404);
+      const digest = (value: string) =>
+        createHash("sha256").update(value).digest();
+      if (
+        !timingSafeEqual(
+          digest(req.headers.authorization || ""),
+          digest(`Bearer ${runnerToken}`),
+        )
+      )
+        return send({ error: "执行器身份无效" }, 401);
+      if (url.pathname === "/api/runner/claim" && req.method === "POST") {
+        const { owner } = await body(req);
+        if (typeof owner !== "string" || !/^[a-z0-9-]{1,100}$/i.test(owner))
+          return send({ error: "执行器编号无效" }, 400);
+        return send({ task: await remote.claim(owner) });
+      }
+      const callback = url.pathname.match(
+        /^\/api\/runner\/runs\/([a-f0-9-]{36})\/(events|result)$/,
+      );
+      if (callback) {
+        const [, id, action] = callback;
+        if (action === "events" && req.method === "POST") {
+          const accepted = await remote.event(
+            id,
+            remoteEvent.parse(await body(req, 100_000)),
+          );
+          return send({ accepted }, accepted ? 200 : 409);
+        }
+        if (action === "result" && req.method === "PUT") {
+          const accepted = await remote.publish(
+            id,
+            remoteResult.parse(await body(req, 10_000_000)),
+          );
+          return send({ accepted }, accepted ? 200 : 409);
+        }
+      }
+      return send({ error: "接口不存在" }, 404);
+    }
     if (
       req.method !== "GET" &&
       req.headers.origin &&
@@ -118,9 +200,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== "GET" && r !== "operator")
       return send({ error: "只读账号无法修改任务" }, 403);
     if (url.pathname === "/api/backup" && req.method === "POST") {
+      if (remote) return send({ error: "公司站点请使用持久数据卷备份" }, 404);
       await mkdir("backups", { recursive: true });
       const snapshot = await db.query<any>(
-        `SELECT json_build_object('runs',(SELECT COALESCE(json_agg(t),'[]') FROM runs t),'companies',(SELECT COALESCE(json_agg(t),'[]') FROM companies t),'versions',(SELECT COALESCE(json_agg(t),'[]') FROM versions t),'run_customers',(SELECT COALESCE(json_agg(t),'[]') FROM run_customers t),'events',(SELECT COALESCE(json_agg(t),'[]') FROM events t),'sources',(SELECT COALESCE(json_agg(t),'[]') FROM sources t),'search_scopes',(SELECT COALESCE(json_agg(t),'[]') FROM search_scopes t)) AS tables`,
+        `SELECT json_build_object('runs',(SELECT COALESCE(json_agg(t),'[]') FROM runs t),'companies',(SELECT COALESCE(json_agg(t),'[]') FROM companies t),'versions',(SELECT COALESCE(json_agg(t),'[]') FROM versions t),'run_customers',(SELECT COALESCE(json_agg(t),'[]') FROM run_customers t),'events',(SELECT COALESCE(json_agg(t),'[]') FROM events t),'sources',(SELECT COALESCE(json_agg(t),'[]') FROM sources t),'search_scopes',(SELECT COALESCE(json_agg(t),'[]') FROM search_scopes t),'research_candidates',(SELECT COALESCE(json_agg(t),'[]') FROM research_candidates t)) AS tables`,
       );
       const file = `backups/research-${Date.now()}.json.gz`;
       await writeFile(
@@ -139,30 +222,36 @@ const server = http.createServer(async (req, res) => {
       return send({
         status: "ok",
         role: r,
-        database: process.env.DATABASE_URL
+        database: process.env.DATABASE_URL?.startsWith("postgres")
           ? "PostgreSQL"
           : "本地 PostgreSQL (PGlite)",
-        engine: "Codex CLI · 真实网页搜索",
+        remote: Boolean(remote),
+        runnerOnline: remote ? await remote.online() : undefined,
+        engine: remote
+          ? "本机 Codex 执行器"
+          : thread
+            ? "本机指定 Codex 对话 · 真实网页搜索"
+            : "Codex CLI · 真实网页搜索",
         outreach: false,
       });
     if (url.pathname === "/api/runs" && req.method === "GET")
       return send(await store.listRuns());
     if (url.pathname === "/api/runs" && req.method === "POST") {
       const v = await body(req);
-      return send(await store.create(v.key, v.input), 201);
+      return send(await store.submitRun(v.key, v.input), 201);
     }
     if (url.pathname === "/api/stats")
       return send(
-        await store.stats(
+        await (remote || store).stats(
           url.searchParams.get("date") ||
             new Date().toLocaleDateString("en-CA", {
               timeZone: "Asia/Shanghai",
             }),
         ),
       );
-    if (url.pathname === "/api/customers") return send(await store.cards());
+    if (url.pathname === "/api/customers") return send(await cardsFor());
     if (url.pathname === "/api/export") {
-      let cards: any[] = await store.cards(
+      let cards: any[] = await cardsFor(
         url.searchParams.get("run") || undefined,
       );
       const q = url.searchParams.get("q")?.toLowerCase(),
@@ -170,7 +259,8 @@ const server = http.createServer(async (req, res) => {
       cards = cards.filter(
         (c) =>
           (!q || JSON.stringify(c.dossier).toLowerCase().includes(q)) &&
-          (!grade || c.dossier.grade === grade),
+          (!grade ||
+            (remote ? customerGrade(c.dossier) : c.dossier.grade) === grade),
       );
       const lines = [
         [
@@ -197,7 +287,7 @@ const server = http.createServer(async (req, res) => {
           d.website,
           d.business,
           d.score ?? "待评估",
-          d.grade,
+          remote ? customerGrade(d) : d.grade,
           d.size,
           d.activity,
           d.contacts
@@ -216,12 +306,43 @@ const server = http.createServer(async (req, res) => {
       );
     }
     const match = url.pathname.match(
-      /^\/api\/runs\/([a-f0-9-]+)(?:\/(cancel|continue))?$/,
+      /^\/api\/runs\/([a-f0-9-]+)(?:\/(cancel|continue|excel))?$/,
     );
     if (match) {
       const run = await store.run(match[1]);
       if (!run) return send({ error: "任务不存在" }, 404);
+      if (match[2] === "excel" && req.method === "GET") {
+        const artifact = await remote?.result(run.id);
+        if (!artifact?.excel)
+          return send({ error: "本轮 Excel 尚未就绪" }, 404);
+        const workbook = Buffer.from(artifact.excel, "base64");
+        res.writeHead(200, {
+          "Content-Type":
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "Content-Disposition": `attachment; filename="customers-${run.id}.xlsx"`,
+          "Content-Length": workbook.length,
+          "Cache-Control": "private, no-store",
+        });
+        return res.end(workbook);
+      }
       if (match[2] === "cancel" && req.method === "POST") {
+        if (remote) {
+          await db.query(
+            `
+            WITH changed AS (
+              UPDATE runs SET cancel_requested=true,updated_at=now(),
+                status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
+                stage=CASE WHEN status='queued' THEN 'cancelled' ELSE stage END,
+                summary=CASE WHEN status='queued' THEN '用户取消待领取任务' ELSE summary END
+              WHERE id=$1 AND status IN ('queued','running') RETURNING id,status,summary
+            )
+            INSERT INTO events(run_id,kind,message)
+            SELECT id,'finish',summary FROM changed WHERE status='cancelled'
+          `,
+            [run.id],
+          );
+          return send({ ok: true });
+        }
         if (["queued", "running"].includes(run.status)) {
           await db.query("UPDATE runs SET cancel_requested=true WHERE id=$1", [
             run.id,
@@ -248,8 +369,13 @@ const server = http.createServer(async (req, res) => {
                 (run.checkpoint.discovery.nextSteps || []).join("；"),
             }
           : run.input;
-        const follow = await store.create(v.key, nextInput, run.id);
-        if (follow.status === "queued" && !allDone) {
+        const follow = await store.submitRun(v.key, nextInput, run.id);
+        if (
+          !remote &&
+          follow.request_key === v.key &&
+          follow.status === "queued" &&
+          !allDone
+        ) {
           await store.checkpoint(follow.id, run.checkpoint);
           await db.query(
             `INSERT INTO run_customers(run_id,company_id,version_id,relation) SELECT $1,company_id,version_id,'复用' FROM run_customers WHERE run_id=$2 ON CONFLICT DO NOTHING`,
@@ -261,8 +387,9 @@ const server = http.createServer(async (req, res) => {
       if (!match[2] && req.method === "GET")
         return send({
           run,
-          cards: await store.cards(run.id),
+          cards: await cardsFor(run.id),
           events: await store.events(run.id),
+          excelReady: Boolean((await remote?.result(run.id))?.excel),
         });
     }
     send({ error: "接口不存在" }, 404);
@@ -270,12 +397,10 @@ const server = http.createServer(async (req, res) => {
     send({ error: String(e).slice(0, 1200) }, 400);
   }
 });
-server.listen(port, "127.0.0.1", () =>
-  console.log(`客户研究工作台 http://127.0.0.1:${port}`),
-);
+server.listen(port, host, () => console.log(`客户研究工作台 ${address}`));
 async function shutdown() {
   clearInterval(interval);
-  worker.controller?.abort();
+  worker?.controller?.abort();
   server.close();
   setTimeout(() => process.exit(0), 3000).unref();
 }
