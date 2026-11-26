@@ -9,6 +9,7 @@ export function companyQueue(
   completed: string[],
   research: (candidate: Candidate) => Promise<void>,
   signal: AbortSignal,
+  concurrency = 10,
 ) {
   const seen = new Set(completed);
   const pending: Candidate[] = [];
@@ -24,7 +25,12 @@ export function companyQueue(
     }
   }
   function start() {
-    while (pending.length && lanes.size < 3 && !failure && !signal.aborted) {
+    while (
+      pending.length &&
+      lanes.size < concurrency &&
+      !failure &&
+      !signal.aborted
+    ) {
       const lane = work();
       lanes.add(lane);
       void lane.then(() => {

@@ -128,6 +128,9 @@ test("重复网页提交只创建一个任务，档案重复保存不新增公�
     assert.equal(before[0].dossier.score, 5);
     assert.equal(after[0].dossier.score, 7);
     assert.equal(after[0].relation, "更新");
+    assert.deepEqual(await store.cards(r.id, [after[0].id]), before);
+    assert.deepEqual(await store.cards(r2.id, [before[0].id]), after);
+    assert.deepEqual(await store.cards(r.id, ["other-company"]), []);
     assert.throws(
       () => validateDossier({ ...dossier, depth: "complete" }),
       /未调查/,

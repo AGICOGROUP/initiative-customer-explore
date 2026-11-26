@@ -235,7 +235,7 @@ const server = http.createServer(async (req, res) => {
         outreach: false,
       });
     if (url.pathname === "/api/runs" && req.method === "GET")
-      return send(await store.listRuns());
+      return send(await store.listRuns(url.searchParams.get("summary") === "1"));
     if (url.pathname === "/api/runs" && req.method === "POST") {
       const v = await body(req);
       return send(await store.submitRun(v.key, v.input), 201);
@@ -260,7 +260,8 @@ const server = http.createServer(async (req, res) => {
         (c) =>
           (!q || JSON.stringify(c.dossier).toLowerCase().includes(q)) &&
           (!grade ||
-            (remote ? customerGrade(c.dossier) : c.dossier.grade) === grade),
+            customerGrade(c.dossier) === grade ||
+            (!remote && c.dossier.grade === grade)),
       );
       const lines = [
         [
@@ -287,7 +288,7 @@ const server = http.createServer(async (req, res) => {
           d.website,
           d.business,
           d.score ?? "待评估",
-          remote ? customerGrade(d) : d.grade,
+          customerGrade(d),
           d.size,
           d.activity,
           d.contacts
@@ -309,6 +310,35 @@ const server = http.createServer(async (req, res) => {
       /^\/api\/runs\/([a-f0-9-]+)(?:\/(cancel|continue|excel))?$/,
     );
     if (match) {
+      const after = url.searchParams.get("after");
+      if (!match[2] && req.method === "GET" && after !== null) {
+        if (!/^(?:0|[1-9]\d{0,18})$/.test(after) || BigInt(after) > 9223372036854775807n)
+          return send({ error: "事件游标无效" }, 400);
+        const run = await store.runActivity(match[1]);
+        if (!run) return send({ error: "任务不存在" }, 404);
+        if (after !== "0" && !(await store.hasRunEvent(run.id, after)))
+          return send({ error: "事件游标不属于当前任务，请重新载入" }, 409);
+        // A remote job remains active through research_finished and transfer.
+        // Publication commits status, the finish event, cards and Excel together.
+        if (!["queued", "running"].includes(run.status))
+          return send({ run, cursor: after, events: [], final: true });
+        const rows = await store.dashboardEvents(run.id, after);
+        const batch = rows.slice(0, 200);
+        const companyIds = new Set<string>();
+        if (!remote)
+          for (const event of batch) {
+            const payload = event.payload as { companyId?: unknown } | null;
+            if (event.kind === "customer" && typeof payload?.companyId === "string")
+              companyIds.add(payload.companyId);
+          }
+        return send({
+          run,
+          cursor: batch.at(-1)?.cursor ?? after,
+          events: batch.map(({ cursor, ...event }) => event),
+          ...(companyIds.size ? { cards: await store.cards(run.id, [...companyIds]) } : {}),
+          ...(rows.length > batch.length ? { more: true } : {}),
+        });
+      }
       const run = await store.run(match[1]);
       if (!run) return send({ error: "任务不存在" }, 404);
       if (match[2] === "excel" && req.method === "GET") {
@@ -326,30 +356,20 @@ const server = http.createServer(async (req, res) => {
         return res.end(workbook);
       }
       if (match[2] === "cancel" && req.method === "POST") {
-        if (remote) {
-          await db.query(
+        await db.query(
             `
             WITH changed AS (
               UPDATE runs SET cancel_requested=true,updated_at=now(),
                 status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
                 stage=CASE WHEN status='queued' THEN 'cancelled' ELSE stage END,
-                summary=CASE WHEN status='queued' THEN '用户取消待领取任务' ELSE summary END
+                summary=CASE WHEN status='queued' THEN $2 ELSE summary END
               WHERE id=$1 AND status IN ('queued','running') RETURNING id,status,summary
             )
             INSERT INTO events(run_id,kind,message)
             SELECT id,'finish',summary FROM changed WHERE status='cancelled'
           `,
-            [run.id],
-          );
-          return send({ ok: true });
-        }
-        if (["queued", "running"].includes(run.status)) {
-          await db.query("UPDATE runs SET cancel_requested=true WHERE id=$1", [
-            run.id,
-          ]);
-          if (run.status === "queued")
-            await store.finish(run.id, "cancelled", "用户取消，保留已有结果");
-        }
+            [run.id, remote ? "用户取消待领取任务" : "用户取消，保留已有结果"],
+        );
         return send({ ok: true });
       }
       if (match[2] === "continue" && req.method === "POST") {
@@ -384,13 +404,25 @@ const server = http.createServer(async (req, res) => {
         }
         return send(follow, 201);
       }
-      if (!match[2] && req.method === "GET")
+      if (!match[2] && req.method === "GET") {
+        const [cards, rows, excelReady] = await Promise.all([
+          cardsFor(run.id),
+          store.dashboardEvents(run.id),
+          remote?.excelReady(run.id),
+        ]);
+        const events = rows.map(({ cursor, ...event }) => event);
         return send({
           run,
-          cards: await cardsFor(run.id),
-          events: await store.events(run.id),
-          excelReady: Boolean((await remote?.result(run.id))?.excel),
+          cards,
+          events,
+          cursor: rows.at(-1)?.cursor ?? "0",
+          progress: researchProgress(
+            events as Parameters<typeof researchProgress>[0],
+            cards as Parameters<typeof researchProgress>[1],
+          ),
+          excelReady: Boolean(excelReady),
         });
+      }
     }
     send({ error: "接口不存在" }, 404);
   } catch (e) {
@@ -406,3 +438,4 @@ async function shutdown() {
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+import { researchProgress } from "./research-progress";

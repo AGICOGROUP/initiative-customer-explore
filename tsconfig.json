@@ -25,5 +25,5 @@
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules", "cloud-site", "cloud-source"]
+  "exclude": ["node_modules", "cloud-site", "cloud-source", "outputs"]
 }

@@ -1,0 +1,18 @@
+{
+  "name": "(?:[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ]*(?:['’-][A-Za-zÀ-ÖØ-öø-ÿ]+)*(?:[ \\t]+[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’-][A-Za-zÀ-ÖØ-öø-ÿ]+)*){1,7}|[一-龥]{2,4})",
+  "role": "(?:sóci[oa](?:[- ]administrador[a]?)?|administrador[a]?|presidente|diretor[a]?(?: (?:comercial|industrial|executiv[oa]|de operaç[õo]es))?|CEO|chief executive officer|managing director|procurement (?:director|manager)|plant manager|operations (?:director|manager)|director|owner|总经理|董事长|采购经理|运营总监|厂长)",
+  "historicalRole": "曾任|曾在|离任|卸任|前任|历史合同|历史工程合同|行业协会|协会.{0,16}(?:监事|协调人)|(?:现任|在任|当前)(?:岗位|任职|职位|职务).{0,6}(?:未核|待核|不明)|former |no longer|resigned|retired|ex-diretor|历史任职|历史岗位|历史职务|已卸任|外部顾问|外部会计",
+  "notPerson": "(?:\\b(?:company|team|office|department|cement|concrete|concretos|group|grupo|corporation|ltda|limited|plant|factory|staff|unknown|partner|manager|director|supplier|not|verified|unavailable)\\b|公司|集团|部门|团队|管理层|未知|不详|员工|经理|厂长)",
+  "priorityRole": "采购|设备|厂长|厂站|运营|总经理|procurement|equipment|plant|operation|compras|operaç|managing director|商务|商业|销售|commercial|comercial|sales|vendas",
+  "restrictedContact": "会计|财务|财税|税务|税收|开票|发票|催收|招聘|人力资源|隐私|法务|会计师|accounting|accountant|accounts[ ._-]?(?:payable|receivable)|contab|fiscal|financ|controlador|tribut|recrut|privacidade|privacy|faturamento|cobran[cç]a|(?:^|[^a-z])(?:hr|rh|dpo)(?:[^a-z]|$)",
+  "commercialContact": "通用|总公司邮箱|公司邮箱|商务|商业|业务咨询|销售|采购|public enquiries|commercial|comercial|vendas|sales|purchas|procurement|compras|contato|contact|info@",
+  "notOperating": "尚未投产|未投产|已停业|已停产|注销|清算|停运|歇业|停工|拟建|拟开工|拟投产|计划(?:开工|投产|建设|扩产)|许可申请|申请.{0,12}许可|营业许可续期|注册状态|登记状态|税务登记|工商登记|注册日期|成立时间|仅.{0,6}登记|ceased operations|wound up|not yet operational|planned construction|proposed plant|许可(?:证)?续期|申请续期|登记.{0,8}(?:存续|活跃|有效)|无法确认.{0,6}(?:经营|投产)|尚未证实.{0,6}(?:经营|投产)|(?:cnpj|cadastro).{0,12}ativ[oa]|situação cadastral|registered as active|active registration|renovação da licença|renewal of (?:a |the )?licen[cs]e|未核到.{0,8}(?:经营|活动|供货)|网页.{0,8}(?:更新日|访问日)|no evidence of operations|not operating|(?:申请.{0,40}许可|许可.{0,10}待核)|水拟用于|拟用于.{0,12}生产",
+  "projectClaim": "交付|供货|供应|浇筑|投产|投运|开工|竣工|已建成|已启用|投入(?:使用|运营|生产)|中标|签订.{0,10}(?:工程|供货|施工|采购)合同|开始(?:建设|生产|运营)|供应方|供应商|supplied|delivered|commissioned|opened|inaugurated|awarded",
+  "projectQuote": "fornec(?:e|eu|edor[a]?|imento)|execut(?:a|ada|ad[oa]|ou)|concretagem|inaugur(?:ou|ad[oa])|entreg(?:ou|ue)|iniciou|venceu|suppl(?:ied|ies|ying|ier)|deliver(?:ed|ies)|commissioned|began (?:construction|production)|opened|inaugurated|awarded|供货|供应|交付|浇筑|投产|投运|开工|竣工|中标",
+  "genericCompanyWord": "^(?:group|grupo|company|construtora|construcao|construcciones|concreto[s]?|concrete|cement[o]?|industria|ind[uú]stria|engenharia|private|limited|ltda|corporation|sa|precast|plant|companhia|empresa|pvt|servi[cç]os)$",
+  "subjectToEvent": "[\\s,]*(?:(?:concretos?|concrete|ltda|ltd|s\\.?a\\.?|private|limited|is|has|was|the|a|é|foi|o|pela|successfully|officially)\\.?\\s+|已|正式|成功|开始){0,5}",
+  "activityClaim": "招聘|招工|展位合作|岗位|复工|生产(?:中|线|作业|经营)|开业|开设|新开|扩产|启用|营业中|运营中|参展|出口|承建|施工|承包|安装|投标|订单|工程款|hiring|recruiting|manufactur(?:ed|ing)|operating (?:a |its )?plant|production line|construction work",
+  "passiveProject": "(?:(?:supplied|delivered|executed|commissioned|opened|inaugurated)\\s+by|awarded\\s+to|(?:realizad[oa]|executad[oa]|fornecid[oa]|entregue)\\s+(?:pela|pelo|por))\\s+(?:(?:empresa|grupo|company)\\s+)?",
+  "pendingChannel": "历史(?:任职|登记|联系|.{0,8}邮箱|.{0,8}电话)|已离职|已停用|(?:目标.{0,20})?(?:专属归属|主体归属|当前有效性)(?:尚|仍)?(?:未核|待核)|外部(?:会计|代理|顾问)|external (?:accountant|agent)|former employee",
+  "untestedMailDelivery": "(?:邮箱)?(?:投递|送达)(?:有效性|状态)?(?:尚|仍)?(?:未验证|未核实|未核验|待核实|待核验|待验证|未测试)"
+}

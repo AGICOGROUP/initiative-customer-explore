@@ -5,6 +5,31 @@ import { migrate, openDB } from "../src/db";
 import { RemoteRuns } from "../src/remote-runs";
 import { Store } from "../src/store";
 
+test("dashboard cursors remain exact, ordered, and scoped to one task", async () => {
+  const db = await openDB(":memory:");
+  try {
+    await migrate(db);
+    const store = new Store(db);
+    const input = { country: "巴西", product: "搅拌站" };
+    const first = await store.create("dashboard-first", input);
+    const second = await store.create("dashboard-second", input);
+    await db.query("SELECT setval('events_id_seq', 9007199254740991)");
+    await store.event(first.id, "stage", "第一条记录");
+    await store.event(second.id, "stage", "另一任务");
+    await store.event(first.id, "stage", "第二条记录");
+    const events = await store.dashboardEvents(first.id);
+    assert.deepEqual(events.map(({ id }) => id), ["9007199254740992", "9007199254740994"]);
+    assert.equal(await store.hasRunEvent(first.id, "9007199254740993"), false);
+    assert.deepEqual(await store.dashboardEvents(first.id, events[0].cursor), [events[1]]);
+    assert.deepEqual(await store.dashboardEvents(first.id, events[1].cursor), []);
+    await store.finish(first.id, "partial", "交付完成");
+    assert.equal((await store.runActivity(first.id)).status, "partial");
+    assert.equal((await store.dashboardEvents(first.id, events[1].cursor))[0].kind, "finish");
+  } finally {
+    await db.close();
+  }
+});
+
 test("continuing a run reopens the active continuation instead of queuing another", async () => {
   const db = await openDB(":memory:");
   try {

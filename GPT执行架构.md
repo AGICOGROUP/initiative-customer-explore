@@ -19,7 +19,7 @@
 - app/page.tsx、app/style.css 已有提交表单、任务选择、历史、详情和 CSV 入口。在原页面上完成演示交互。
 - src/server.ts 已提供 /api/runs、任务详情、统计和导出，同时定时调用同进程 Worker。公司站点模式要停用本地执行器，只入队和接收回传，保留既有本机使用方式。沿用服务端生成的任务编号和提交幂等逻辑。
 - src/agent.ts 有固定线程 resume 和临时 CLI 调用两条路径。桌面对话曾出现 active writer。网页任务使用独立会话，禁止读取全局固定线程来接续桌面对话。启动后记录实际 CLI 会话标识和回执。
-- scripts/research.ts 自行生成本地任务编号；src/worker.ts 会读取 research-rules.md 并逐家循环。仅运行这条命令不足以证明网页走了当前 Skill 的三代理流程。业务规则只维护在 .agents/skills/agico-customer-research/。先验证本机 CLI 能在项目目录加载该 Skill 并执行派发，读取安装版本的帮助和实际事件；不能以成功启动进程代替验证。
+- scripts/research.ts 自行生成本地任务编号，src/worker.ts 读取 initiative-customer-explore 的研究规则并逐家执行。业务规则维护在 .agents/skills/initiative-customer-explore/。在网页任务的实际事件中核对技能加载和逐家派发。
 - src/store.ts、src/db.ts 用于持久化，scripts/merge-deep-research.py 与 scripts/research-excel.py 已支持汇总和导表。并行深查的汇总脚本目前只输出文件，需把结构化档案和来源按本轮 ID 写入本机库，再生成可回传的快照。核对两种档案格式的联系人、单位和来源映射，保留缺字段的公司。
 
 ## 三、实现顺序

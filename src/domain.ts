@@ -11,6 +11,43 @@ export const inputSchema = z.object({
 });
 export type ResearchInput = z.infer<typeof inputSchema>;
 const text = z.string();
+const personEvidence = z.object({
+  name: text,
+  role: text,
+  sourceUrl: text,
+  quote: text,
+});
+const websiteEvidence = z.object({ sourceUrl: text, quote: text });
+const sourceReview = z.object({
+  url: text,
+  outcome: z.enum(["read", "blocked", "unchecked"]),
+  detail: text,
+});
+export const contactFields = [
+  "官网", "企业邮箱", "地址", "联系人姓名", "现任职位", "个人工作邮箱", "个人工作电话",
+] as const;
+const fieldReview = z.object({
+  outcome: z.enum(["找到线索", "已查未找到", "来源受限", "未完成"]),
+  detail: text,
+  attempts: z.array(text),
+});
+export const fieldReviews = z.object(
+  Object.fromEntries(contactFields.map((field) => [field, fieldReview])) as Record<
+    (typeof contactFields)[number],
+    typeof fieldReview
+  >,
+);
+const opportunityBasis = z
+  .object({
+    sourceUrl: text,
+    projectQuote: text,
+    dateQuote: text,
+    buyer: text,
+    action: text,
+    asset: text,
+    kind: z.enum(["open_procurement", "approved_investment"]),
+  })
+  .nullable();
 export const categories = [
   "主体与地点",
   "业务与设备场景",
@@ -77,6 +114,29 @@ export const dossierSchema = z.object({
   ),
 });
 const persistedDossierSchema = dossierSchema.extend({
+  candidateName: text.optional(),
+  sourceReviews: z
+    .array(
+      sourceReview.extend({
+        checkedByExecutor: z.boolean(),
+      }),
+    )
+    .optional(),
+  opportunityBasis: opportunityBasis.optional(),
+  people: z.array(personEvidence).optional(),
+  websiteEvidence: websiteEvidence.optional(),
+  unverifiedPeople: z.array(personEvidence).optional(),
+  unverifiedContacts: dossierSchema.shape.contacts.optional(),
+  unverifiedAddresses: dossierSchema.shape.addresses.optional(),
+  fieldAudit: z.array(z.object({
+    field: z.enum(contactFields),
+    status: z.enum(["已核实", "有线索待核实", "已查未找到", "核查未完成"]),
+    first: fieldReview.optional(),
+    second: fieldReview.optional(),
+  })).optional(),
+  unverifiedWebsite: z
+    .object({ url: text, sourceUrl: text, reason: text })
+    .optional(),
   assessmentEvidence: z
     .array(
       z.object({ category: z.enum(categories), sourceUrl: text, quote: text }),
@@ -85,8 +145,39 @@ const persistedDossierSchema = dossierSchema.extend({
 });
 export type Dossier = z.infer<typeof persistedDossierSchema>;
 export const researchDossierSchema = dossierSchema.extend({
+  opportunityBasis,
+  people: z.array(personEvidence),
+  websiteEvidence,
   assessmentQuotes: z.array(text),
+  fieldReviews: fieldReviews.partial().optional(),
 });
+export type ResearchSubmission = z.infer<typeof researchDossierSchema>;
+export const contactFollowupSchema = dossierSchema
+  .pick({
+    addresses: true,
+    contacts: true,
+    facts: true,
+  })
+  .extend({
+    people: z.array(personEvidence),
+    website: text,
+    websiteEvidence,
+    reviews: z.array(sourceReview),
+    fieldReviews: fieldReviews.partial().optional(),
+    reassessment: researchDossierSchema
+      .pick({
+        procurementRole: true,
+        opportunity: true,
+        opportunityBasis: true,
+        fit: true,
+        score: true,
+        reasons: true,
+        assessmentQuotes: true,
+      })
+      .extend({ match: z.enum(["matched", "pending"]) })
+      .nullable(),
+  });
+export type ContactFollowup = z.infer<typeof contactFollowupSchema>;
 export function prepareDossier(value: unknown) {
   const d = persistedDossierSchema.parse(value);
   for (const category of categories) {

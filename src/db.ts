@@ -51,6 +51,12 @@ export async function migrate(db: DB) {
       website text NOT NULL DEFAULT '', reason text NOT NULL DEFAULT '',
       discovered_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(run_id,name)
     )`,
+    `CREATE TABLE IF NOT EXISTS research_submissions(
+      run_id text NOT NULL REFERENCES runs(id), candidate_name text NOT NULL,
+      submission jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY(run_id,candidate_name)
+    )`,
+    "ALTER TABLE research_submissions ADD COLUMN IF NOT EXISTS contact_followup jsonb",
   ];
   for (const s of sql) await db.query(s);
   await archiveResearchCandidates(db);

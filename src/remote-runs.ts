@@ -182,6 +182,13 @@ export class RemoteRuns {
       )
     ).rows[0];
   }
+  async excelReady(id: string) {
+    const result = await this.db.query(
+      "SELECT 1 FROM remote_runs WHERE run_id=$1 AND COALESCE(result->>'excel','') <> ''",
+      [id],
+    );
+    return result.rows.length > 0;
+  }
 
   async cards(id?: string) {
     return (

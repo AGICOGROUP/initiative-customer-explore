@@ -1,6 +1,12 @@
 import { randomUUID, createHash } from "node:crypto";
 import { archiveResearchCandidates, type DB } from "./db";
-import { inputSchema, validateDossier, type Dossier } from "./domain";
+import {
+  inputSchema,
+  validateDossier,
+  type Dossier,
+  type ResearchSubmission,
+  type ContactFollowup,
+} from "./domain";
 const normalized = (s: string) =>
   s
     .normalize("NFKC")
@@ -34,6 +40,48 @@ export class Store {
   private pendingSubmissions = Promise.resolve();
 
   constructor(public db: DB) {}
+  async submission(id: string, candidate: string) {
+    const result = await this.db.query<{ submission: ResearchSubmission }>(
+      "SELECT submission FROM research_submissions WHERE run_id=$1 AND candidate_name=$2",
+      [id, candidate],
+    );
+    return result.rows[0]?.submission;
+  }
+  async archiveSubmission(
+    id: string,
+    candidate: string,
+    value: ResearchSubmission,
+  ) {
+    const json = JSON.stringify(value, (_, v) =>
+      typeof v === "string" ? cleanEventText(v) : v,
+    );
+    await this.db.query(
+      "INSERT INTO research_submissions(run_id,candidate_name,submission) VALUES($1,$2,$3) ON CONFLICT(run_id,candidate_name) DO NOTHING",
+      [id, candidate, json],
+    );
+  }
+  async contactFollowup(id: string, candidate: string) {
+    const result = await this.db.query<{
+      contact_followup: ContactFollowup | null;
+    }>(
+      "SELECT contact_followup FROM research_submissions WHERE run_id=$1 AND candidate_name=$2",
+      [id, candidate],
+    );
+    return result.rows[0]?.contact_followup;
+  }
+  async archiveContactFollowup(
+    id: string,
+    candidate: string,
+    value: ContactFollowup,
+  ) {
+    const json = JSON.stringify(value, (_, v) =>
+      typeof v === "string" ? cleanEventText(v) : v,
+    );
+    await this.db.query(
+      "UPDATE research_submissions SET contact_followup=$3 WHERE run_id=$1 AND candidate_name=$2 AND contact_followup IS NULL",
+      [id, candidate, json],
+    );
+  }
   async event(
     id: string,
     kind: string,
@@ -92,10 +140,10 @@ export class Store {
     );
     return submission;
   }
-  async listRuns() {
+  async listRuns(summary = false) {
     return (
       await this.db.query(
-        "SELECT * FROM runs ORDER BY created_at DESC LIMIT 100",
+        `SELECT ${summary ? "id,input,status,stage,created_at,updated_at" : "*"} FROM runs ORDER BY created_at DESC LIMIT 100`,
       )
     ).rows;
   }
@@ -110,6 +158,44 @@ export class Store {
       ])
     ).rows;
   }
+  async runActivity(id: string) {
+    return (await this.db.query<{
+      id: string;
+      status: string;
+      stage: string;
+      updated_at: string;
+      cancel_requested: boolean;
+    }>("SELECT id,status,stage,updated_at,cancel_requested FROM runs WHERE id=$1", [id])).rows[0];
+  }
+  async hasRunEvent(id: string, cursor: string) {
+    const result = await this.db.query(
+      "SELECT 1 FROM events WHERE run_id=$1 AND id=$2::bigint",
+      [id, cursor],
+    );
+    return result.rows.length > 0;
+  }
+  async dashboardEvents(id: string, after?: string) {
+    return (await this.db.query<{
+      id: number | string | bigint;
+      cursor: string;
+      run_id: string;
+      kind: string;
+      message: string;
+      payload: unknown;
+      created_at: string;
+    }>(
+      `SELECT id,id::text AS cursor,run_id,kind,message,payload,created_at
+         FROM events WHERE run_id=$1 ${after === undefined ? "ORDER BY events.id" : "AND events.id>$2::bigint ORDER BY events.id LIMIT 201"}`,
+      after === undefined ? [id] : [id, after],
+    )).rows.map((event) => ({
+      ...event,
+      id:
+        typeof event.id === "bigint" ||
+        (typeof event.id === "number" && !Number.isSafeInteger(event.id))
+          ? event.cursor
+          : event.id,
+    }));
+  }
   async stage(id: string, stage: string) {
     await this.db.query(
       "UPDATE runs SET stage=$2,updated_at=now() WHERE id=$1",
@@ -119,10 +205,13 @@ export class Store {
   }
   async finish(id: string, status: string, summary: string) {
     await this.db.query(
-      "UPDATE runs SET status=$2,stage=$2,summary=$3,updated_at=now() WHERE id=$1",
+      `WITH finished AS (
+        UPDATE runs SET status=$2,stage=$2,summary=$3,updated_at=now()
+        WHERE id=$1 RETURNING id
+      )
+      INSERT INTO events(run_id,kind,message) SELECT id,'finish',$3 FROM finished`,
       [id, status, summary],
     );
-    await this.event(id, "finish", summary);
   }
   async checkpoint(id: string, data: unknown) {
     await this.db.query(
@@ -131,13 +220,13 @@ export class Store {
     );
     await archiveResearchCandidates(this.db, id);
   }
-  async cards(runId?: string) {
+  async cards(runId?: string, companyIds?: string[]) {
     return (
       await this.db.query(
         runId
-          ? `SELECT c.id,v.dossier,v.created_at,rc.relation,v.run_id,(SELECT input FROM runs WHERE id=v.run_id) AS profile FROM run_customers rc JOIN versions v ON v.id=rc.version_id JOIN companies c ON c.id=v.company_id WHERE rc.run_id=$1 ORDER BY v.created_at`
+          ? `SELECT c.id,v.dossier,v.created_at,rc.relation,v.run_id,(SELECT input FROM runs WHERE id=v.run_id) AS profile FROM run_customers rc JOIN versions v ON v.id=rc.version_id JOIN companies c ON c.id=v.company_id WHERE rc.run_id=$1 ${companyIds ? "AND rc.company_id=ANY($2::text[])" : ""} ORDER BY v.created_at`
           : `SELECT DISTINCT ON(c.id) c.id,v.dossier,v.created_at,v.run_id,'最新' AS relation,(SELECT input FROM runs WHERE id=v.run_id) AS profile FROM companies c JOIN versions v ON v.company_id=c.id ORDER BY c.id,v.created_at DESC`,
-        runId ? [runId] : [],
+        runId ? (companyIds ? [runId, companyIds] : [runId]) : [],
       )
     ).rows;
   }

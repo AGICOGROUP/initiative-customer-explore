@@ -29,7 +29,7 @@
 
 ## 直接运行核心流程
 
-需要 Node.js 24 和已登录的 Codex CLI。使用[项目 Skill](.agents/skills/agico-customer-research/SKILL.md)或运行以下命令。任务 JSON 需要 `country`、`type` 和 `product`。
+需要 Node.js 24 和已登录的 Codex CLI。使用[initiative-customer-explore](.agents/skills/initiative-customer-explore/SKILL.md)或运行以下命令。任务 JSON 需要 `country`、`type` 和 `product`。
 
 ```powershell
 npm ci
