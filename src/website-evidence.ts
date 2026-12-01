@@ -1,6 +1,7 @@
 import type { Dossier } from "./domain";
 
-type Page = { url: string; text: string; title?: string; links?: string[]; footerText?: string };
+type Page = { url: string; text: string; title?: string; links?: string[]; footerText?: string;
+  organizations?: { name: string; url: string }[] };
 function siteHost(raw: string) {
   try {
     const u = new URL(raw);
@@ -18,7 +19,9 @@ const words = (s: string) =>
     .trim();
 
 const legalPath =
-  /(?:legal[-_]?notice|impressum|aviso[-_]de[-_]privacidad|avisos?[-_]privacidad|privacy[-_]?policy|politicas?[-_]de[-_]privacidad|mentions[-_]legales)/i;
+  /(?:legal[-_]?notice|impressum|aviso[-_]de[-_]privacidad|avisos?[-_]privacidad|privacy[-_]?policy|politicas?[-_]de[-_]privacidad|mentions[-_]legales|(?:^|[-_/])kvkk(?:[-_/.]|$))/i;
+const contactPath =
+  /(?:^|[-_/])(?:contact(?:-us)?|contato|contacto|iletisim|kurumsal|hakkimizda|firma-profili|about(?:-us)?|quienes-somos|sobre(?:-nos)?|investor(?:s|-relations)?)(?:[-_/.]|$)/i;
 const literal = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const legalEntity = (name: string) =>
   words(name)
@@ -29,6 +32,7 @@ const legalEntity = (name: string) =>
 const turkishEntity = (s: string) =>
   words(s)
     .replace(/ı/g, "i")
+    .replace(/\bins (?=san(?:ayi)?\b)/g, "insaat ")
     .replace(/\b(?:san|sanayi) (?:ve )?(?:tic|ticaret)\b/g, "sanayi ve ticaret")
     .replace(/\bltd sti\b/g, "limited sirketi")
     .replace(/\ba s\b/g, "anonim sirketi");
@@ -43,17 +47,30 @@ function turkishWebsiteQuote(d: Dossier, page: Page) {
   const candidateQuotes = (start: number, end: number) =>
     tokens.filter((token) => token.index < start).slice(-24)
       .map((token) => page.text.slice(token.index, end).trim());
+  if (legalPath.test(path) && /\b(?:limited|anonim) sirketi$/u.test(company)) {
+    for (const marker of page.text.matchAll(/veri sorumlusu(?: olarak)?/giu)) {
+      const end = marker.index + marker[0].length;
+      const expected = turkishEntity(marker[0]);
+      const before = candidateQuotes(marker.index, end).find((text) => turkishEntity(text) === company + " " + expected);
+      if (before) return before;
+      const companyTokens = tokens.filter((token) => token.index >= end).slice(0, 24);
+      for (const token of companyTokens) {
+        const quote = page.text.slice(marker.index, token.index + token[0].length).trim();
+        if (turkishEntity(quote) === expected + " " + company) return quote;
+      }
+    }
+  }
   if (/^\/(?:tr\/?|tr\/home-tr\/?|index\.html?)?$/i.test(path) && titles[0] === company) {
     // A site titled with the brand and explicitly presenting its own operation.
     for (const marker of page.text.matchAll(/;/gu)) {
       const description = page.text.slice(marker.index + 1, marker.index + 220);
-      if (!/\b(?:uretim|uretimi|tesisi)\b/u.test(turkishEntity(description))) continue;
+      if (!/\b(?:uretim\w*|tesisi|hizmet vermekteyiz)\b/u.test(turkishEntity(description))) continue;
       const brand = candidateQuotes(marker.index, marker.index)
         .find((quote) => turkishEntity(quote) === company);
       if (brand) return brand + ";" + description.trimEnd();
     }
   }
-  if (!/^\/(?:tr\/)?(?:kurumsal|hakkimizda|firma-profili)\/?$/i.test(path))
+  if (!contactPath.test(path))
     return "";
   // Corporate self-identification, including local legal abbreviations.
   const brandedTitle = titles.some((title) => {
@@ -71,6 +88,26 @@ function turkishWebsiteQuote(d: Dossier, page: Page) {
   return "";
 }
 
+function indianWebsiteQuote(d: Dossier, page: Page, host: string) {
+  if (!/^(?:印度(?:西部|东部|北部|南部)?|india(?: west| east| north| south)?)$/iu.test(d.country.trim())) return "";
+  const entity = (s: string) => words(s).replace(/\bpvt\b/g, "private").replace(/\bltd\b/g, "limited");
+  const company = entity(d.name);
+  if (!/\b(?:limited|llp)$/u.test(company) || company.split(" ").length < 3) return "";
+  // Use an identified company's own statutory letterhead. Keep the legal
+  // name, company number and stated website together in one short record.
+  for (const match of page.text.matchAll(/(?:\bCIN\b|\bCorporate Identity Number\b)\s*[:–-]?\s*[LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}\b/gi)) {
+    const block = page.text.slice(Math.max(0, match.index - 330), match.index + match[0].length + 180);
+    const expected = new RegExp(String.raw`\b${literal(company)}\b`, "u");
+    const websites = [...block.matchAll(/\b(?:website|w)\s*[:–-]\s*((?:https?:\/\/)?(?:www\.)?[a-z\d.-]+\.[a-z]{2,})(?=[\s,;|/)]|$)/gi)];
+    if (!expected.test(entity(block)) || websites.length !== 1) continue;
+    const website = websites[0][1];
+    if (siteHost(website.startsWith("http") ? website : "https://" + website) !== host) continue;
+    const legalNames = entity(block).match(/\b(?:private limited|limited|llp)\b/g) || [];
+    if (legalNames.length === 1) return block.trim();
+  }
+  return "";
+}
+
 /** Limited same-host navigation, only from already read pages. */
 export function websiteLegalLinks(
   website: string,
@@ -78,20 +115,21 @@ export function websiteLegalLinks(
 ) {
   const host = siteHost(website);
   if (!host) return [];
-  const links = new Set<string>();
+  const legal = new Set<string>();
+  const contacts = new Set<string>();
   for (const page of pages.values()) {
     if (siteHost(page.url) !== host) continue;
     for (const link of page.links ?? []) {
       try {
         const url = new URL(link, page.url);
-        if (siteHost(url.href) !== host || !legalPath.test(url.pathname))
-          continue;
+        if (siteHost(url.href) !== host) continue;
         url.hash = "";
-        links.add(url.href);
+        if (legalPath.test(url.pathname)) legal.add(url.href);
+        else if (contactPath.test(url.pathname)) contacts.add(url.href);
       } catch {}
     }
   }
-  return [...links].slice(0, 2);
+  return [...legal, ...contacts].slice(0, 2);
 }
 
 function alternativeWebsiteEvidence(
@@ -105,9 +143,31 @@ function alternativeWebsiteEvidence(
   const exactName = new RegExp(`\\b${subject}\\b`, "u");
   for (const [sourceUrl, page] of pages) {
     if (siteHost(page.url) !== host) continue;
-    const localQuote = turkishWebsiteQuote(d, page);
+    const metadata = page.organizations?.filter((organization) => siteHost(organization.url) === host) ?? [];
+    if (metadata.length && metadata.every((organization) => legalEntity(organization.name) === company))
+      return { sourceUrl, quote: `官网组织资料：${metadata[0].name} · ${metadata[0].url}` };
+    const localQuote = turkishWebsiteQuote(d, page) || indianWebsiteQuote(d, page, host);
     if (localQuote) return { sourceUrl, quote: localQuote };
     const raw = page.text;
+    if (/^(?:巴西|brasil|brazil)$/iu.test(d.country.trim())) {
+      const linkedRegistration = new RegExp(`\\b${subject}\\s+cnpj\\b`, "u");
+      for (const registration of raw.matchAll(/\bCNPJ\s*[:–-]?\s*\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/giu)) {
+        const block = (page.footerText?.includes(registration[0]) ? page.footerText :
+          raw.slice(Math.max(0, registration.index - 135), registration.index + registration[0].length + 135));
+        if (block.length < 480 && linkedRegistration.test(legalEntity(block)) &&
+            (block.match(/\bCNPJ\b/gi) ?? []).length === 1 &&
+            (legalEntity(block).match(/\b(?:ltda|eireli|s a)\b/g) ?? []).length <= 1)
+          return { sourceUrl, quote: block.trim() };
+      }
+    }
+    const brazilianAbout = /^(?:巴西|brasil|brazil)$/iu.test(d.country.trim()) &&
+      /^\/(?:sobre(?:-nos)?|quem-somos)\/?$/i.test(new URL(page.url).pathname) &&
+      /\bltda$/u.test(company) && words(page.title || "") === company.replace(/ ltda$/u, "");
+    if (brazilianAbout) {
+      const naming = /passou a se denominar\s+([^.!?;\r\n]{5,150})/iu.exec(raw);
+      if (naming && legalEntity(naming[1]) === company)
+        return { sourceUrl, quote: naming[0] };
+    }
     // A copyright holder or the expressly named website controller is
     // attributable. A group list, team page or a legal-name mention is not.
     for (const match of (page.footerText || raw).matchAll(
@@ -172,10 +232,10 @@ function alternativeWebsiteEvidence(
   return undefined;
 }
 
-export const hasAlternateWebsiteEvidence = (
+export const hasWebsiteEvidence = (
   d: Dossier,
   pages: ReadonlyMap<string, Page>,
-) => Boolean(alternativeWebsiteEvidence(d, pages));
+) => Boolean(d.website && reconcileWebsite({ ...d, gaps: [] }, pages));
 
 /** The quote must establish who operates the site, or explicitly identify the company's domain. */
 export function reconcileWebsite(d: Dossier, pages: ReadonlyMap<string, Page>) {

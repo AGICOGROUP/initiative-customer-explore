@@ -40,6 +40,15 @@ const untestedMailDelivery = new RegExp(rules.untestedMailDelivery, "giu");
 export const contactNeedsVerification = (c: Contact) =>
   pendingChannel.test(c.role + " " + c.status) ||
   /待核|未核|未验证|unverified|pending/i.test(c.status.replace(untestedMailDelivery, ""));
+
+const otherContactScope = new RegExp(rules.contactOtherScope, "iu");
+const historicalLead = new RegExp(rules.contactHistoricalLead, "iu");
+export function pendingContactLabel(c: Contact) {
+  const context = c.role + " " + c.status;
+  return c.kind === "person" && otherContactScope.test(context) ? "关联主体渠道，勿作该公司直联"
+    : c.kind === "person" && historicalLead.test(context) ? "历史工作渠道，现任及有效性待核"
+    : "联系渠道待核实";
+}
 export function historicalPersonRole(
   facts: Fact[],
   name: string,
@@ -132,7 +141,7 @@ export function dossierPeople(
       !c.channel ||
       genericMailbox.test(c.channel.trim()) ||
       contactNeedsVerification(c) ||
-      historicalPersonRole(d.facts, c.name, c.role, c.sourceUrl)
+      (!c.status.startsWith("来源已披露") && historicalPersonRole(d.facts, c.name, c.role, c.sourceUrl))
     )
       continue;
     const key = normalize(c.name);

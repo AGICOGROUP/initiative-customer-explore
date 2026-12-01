@@ -35,6 +35,21 @@ const page = (url: string, text: string, links: string[] = []) => ({
   title: "",
 });
 
+test("Brazilian supplier profile verifies one person's labelled business mobile, not shared phone or masked email", () => {
+  const url = "https://www.pdfma.com.br/ficticia";
+  const profile = "Todas as informações foram preenchidas pela própria empresa. Razão social Example Concrete Nome Fantasia Precast Example "
+    + "Atendimento comercial Ana Oliveira E-mail comercial [email protected] Telefone comercial (98) 3232-0000 Celular comercial Whatsapp (98) 98555-1111 "
+    + "Atendimento comercial Carla Borges Telefone comercial (98) 3232-0000 Celular comercial (98) 98555-2222 Localização CORPORATIVO";
+  const d = { ...dossier(), country: "巴西", name: "Example Concrete", aliases: [], facts: [] };
+  d.contacts = ["+55 (98) 98555-1111", "(98) 3232-0000", "(98) 98555-2222", "email@protected.invalid"].map(channel => ({
+    kind: "person", name: "Ana Oliveira", role: "Diretora", status: "现任待核", channel, sourceUrl: url,
+  }));
+  const sources = new Map([[url, page(url, profile)]]);
+  const checked = applyEvidence(structuredClone(d), sources, []);
+  assert.deepEqual(checked.contacts.map(c => [c.channel, c.role]), [["+55 (98) 98555-1111", ""]]);
+  assert.equal(applyEvidence({ ...structuredClone(d), name: "Different Company" }, sources, []).contacts.length, 0);
+});
+
 test("联系卡按公司核对，保留原始工作渠道并拒绝子公司或公共邮箱串入个人", () => {
   const d = dossier();
   d.country = "墨西哥";
@@ -694,4 +709,131 @@ test("任务内共享 PDF 下载，各页单独核验，临时失败可重试", 
   assert.equal(second.url, base + "#page=2");
   assert.equal((await read(base, signal)).text, "First page\nSecond page");
   assert.equal(downloads, 2);
+});
+
+test("任务级失败缓存以 URL 为单位，临时错误的下一轮可恢复", async () => {
+  const signal = new AbortController().signal;
+  const hits = new Map<string, number>();
+  const seen = createPublicReader(signal, async (url) => {
+    const visit = (hits.get(url.pathname) || 0) + 1;
+    hits.set(url.pathname, visit);
+    if (url.pathname === "/gone") throw Error("HTTP 404");
+    if (url.pathname === "/retry" && visit < 3) throw Error("HTTP 503");
+    return { url, type: "text/html", data: Buffer.from("<p>readable page</p>") };
+  }, 40);
+  for (const suffix of ["#one", "#two", ""])
+    await assert.rejects(seen(site + "/gone" + suffix, signal), /404/);
+  await assert.rejects(seen(site + "/retry", signal), /503/);
+  await assert.rejects(seen(site + "/retry", signal), /503/);
+  await assert.rejects(seen(site + "/retry", signal), { name: "CachedSourceError" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const first = await seen(site + "/retry", signal);
+  const second = await seen(site + "/retry", signal);
+  assert.equal(first, second);
+  assert.equal((await seen(site + "/other", signal)).text, "readable page");
+  assert.deepEqual(Object.fromEntries(hits), { "/gone": 1, "/retry": 3, "/other": 1 });
+});
+
+test("公开企业页按原文声明解码土耳其字符", async () => {
+  const signal = new AbortController().signal;
+  const read = createPublicReader(signal, async (url) => ({
+    url, type: "text/html",
+    data: Buffer.from('<meta charset="iso-8859-9"><title>Kutlucan \xddn\xfeaat</title><p>Kay\xfdt</p>', "latin1"),
+  }));
+  const result = await read(site, signal);
+  assert.equal(result.title, "Kutlucan İnşaat");
+  assert.equal(result.text, "Kayıt");
+});
+
+test("只含 JavaScript 页壳的响应不计为已读原文", async () => {
+  const signal = new AbortController().signal;
+  const read = createPublicReader(signal, async (url) => ({
+    url, type: "text/html",
+    data: Buffer.from('<title>Company</title><body><div id="root"></div><script src="/app.js"></script></body>'),
+  }));
+  await assert.rejects(read(site, signal), /没有可核对的正文/);
+});
+
+test("官网结构化身份可恢复官网及页内公共邮箱，集团多主体标记不当作归属", () => {
+  const raw = (orgs: unknown[]) => parsePublicHtml(site,
+    `<title>Public site</title><script type="application/ld+json">${JSON.stringify(orgs)}</script>
+     <body><a href="mailto:info@fresh-sample.example">Contact</a></body>`);
+  const base = { ...dossier(), website: site, websiteEvidence: { sourceUrl: "", quote: "" } };
+  const own = { "@type": "Organization", legalName: base.name, url: site };
+  const recovery = applyEvidence(structuredClone(base), new Map([[site, raw([own])]]), []);
+  assert.equal(recovery.website, site);
+  assert.equal(recovery.contacts.find((contact) => contact.channel === "info@fresh-sample.example")?.kind, "general");
+  const group = raw([own, { ...own, legalName: "Different Legal Entity" }]);
+  assert.equal(applyEvidence(structuredClone(base), new Map([[site, group]]), []).website, "");
+});
+
+test("印度同域公司函件以法人、CIN 和明示网址核对官网", () => {
+  const base = { ...dossier(), name: "Caldera Concrete Private Limited", aliases: [],
+    country: "印度西部", website: site, websiteEvidence: { sourceUrl: "", quote: "" } };
+  const source = site + "/filing.pdf";
+  const letterhead = "Caldera Concrete Pvt. Ltd. CIN: U12345MH2020PTC123456 W: fresh-sample.example";
+  const result = (text: string) => applyEvidence(structuredClone(base), new Map([[source, page(source, text)]]), []);
+  assert.equal(result(letterhead).website, site);
+  assert.equal(result(letterhead.replace("Caldera Concrete", "Other Concrete")).website, "");
+  assert.equal(result(letterhead + " Subsidiary Holdings Limited").website, "");
+});
+
+test("巴西官方联系地址只容许同街道、门牌、市州和邮编的格式差异", () => {
+  const home = site + "/";
+  const legal = site + "/legal";
+  const about = site + "/about";
+  const title = "Caldera Concretos Ltda";
+  const proof = title + " · Website: " + home;
+  const submitted = "Rua Antonio Jose Fagundes, 638, Capivari de Baixo/SC, CEP 88745-000";
+  const official = "R. Antônio José Fagundes, 638 88745-000 - Capivari de Baixo - SC";
+  const input = { ...dossier(), name: title, website: home, websiteEvidence: {sourceUrl: legal, quote: proof}, facts: [],
+    addresses: [{ type: "工厂兼注册地", address: submitted, sourceUrl: about }] };
+  const read = (address: string, org = proof) => applyEvidence(structuredClone(input), new Map([
+    [home, page(home, address)], [legal, page(legal, org)], [about, page(about, "Indústria")],
+  ]), []);
+  assert.deepEqual(read(official).addresses, [{ address: submitted, sourceUrl: home, type: "官网公开联系地址" }]);
+  assert.equal(read(official.replace("638", "6380")).addresses.length, 0);
+  assert.equal(read(official.replace("Fagundes", "Fernandes")).addresses.length, 0);
+  assert.equal(read(official.replace("745", "744")).addresses.length, 0);
+  assert.equal(read(official, "Empresa Vizinha · Website: " + home).addresses.length, 0);
+  assert.equal(read(official.replace("Capivari de Baixo", "Capivari")).addresses.length, 0);
+});
+
+test("巴西官网页脚须把 CNPJ 与本法人关联，邻近集团记录不能补证", () => {
+  const base = { ...dossier(), name: "Caldera Concretos Ltda",
+    country: "巴西", website: site, websiteEvidence: { sourceUrl: "", quote: "" } };
+  const result = (footer: string) => applyEvidence(structuredClone(base), new Map([[site,
+    parsePublicHtml(site, `<body><p>Serviços de concreto</p><footer>${footer}</footer></body>`)]]), []);
+  assert.equal(result("Caldera Concretos Ltda · CNPJ: 01.234.567/0001-00").website, site);
+  assert.equal(result("Caldera Concretos Ltda · Empresa Vizinha · CNPJ: 01.234.567/0001-00").website, "");
+  assert.equal(result("Caldera Concretos Ltda · CNPJ: 01.234.567/0001-00 · Filial CNPJ: 01.234.567/0002-00").website, "");
+});
+
+test("已核询价和近期采购预算可升等级，一般许可、旧批准、无事件日期或同项目装机不能借用高分", () => {
+  const source = "https://filing.gov.tr/investments";
+  const now = new Date();
+  const day = (n: number) => new Date(+now + n * 86400000).toISOString().slice(0, 10);
+  const d = { ...dossier(), match: "pending" as const, score: 4, facts: [], contacts: [] };
+  const buy = `${d.name} approved the equipment purchase of a batching plant at North Plot for P-1 on ${day(-30)}.`;
+  const offer = `${d.name} issued a request for quotation for a batching plant at North Plot for P-1 on ${day(-30)}. Deadline ${day(30)}. Submit quotations to bids@example.test.`;
+  const signal = (quote: string, stage: NonNullable<Dossier["projectSignals"]>[number]["stage"],
+    date = day(-30), location = "North Plot", projectId = "P-1", url = source) => ({
+    sourceUrl: url, quote, stage, location, projectId, eventDate: date, deadline: stage === "open" ? day(30) : "",
+    project: "", buyer: d.name, equipment: "batching plant", scope: "whole_plant" as const, nextQuestion: "",
+  });
+  const checked = (...signals: NonNullable<Dossier["projectSignals"]>) =>
+    applyEvidence({ ...structuredClone(d), projectSignals: signals },
+      new Map(signals.map(({ sourceUrl, quote }) => [sourceUrl, page(sourceUrl, quote)])), ["旁支失败的引用"]);
+  assert.equal(checked(signal(offer, "open")).score, 8);
+  assert.equal(checked(signal(buy, "investment")).score, 7);
+  const permit = buy.replace("approved the equipment purchase of", "received a permit for");
+  assert.notEqual(checked(signal(permit, "permit")).score, 7);
+  assert.notEqual(checked(signal(buy.replace(day(-30), day(-440)), "investment", day(-440))).score, 7);
+  const announced = signal(buy.replace(`on ${day(-30)}`, ""), "investment", "");
+  assert.notEqual(checked(announced).score, 7);
+  const closed = signal(`${d.name} installed the batching plant at North Plot for P-1 on ${day(-1)}.`, "installed", day(-1),
+    "North Plot", "P-1", source + "/delivery");
+  assert.notEqual(checked(signal(buy, "investment"), closed).score, 7);
+  const otherPlant = { ...closed, location: "East Plot", quote: closed.quote.replace("North Plot", "East Plot") };
+  assert.equal(checked(signal(buy, "investment"), otherPlant).score, 7);
 });

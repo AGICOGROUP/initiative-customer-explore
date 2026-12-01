@@ -3,6 +3,7 @@ import type { ContactFollowup, Dossier, ResearchSubmission } from "./domain";
 import { contactFields, prepareDossier, validateDossier } from "./domain";
 import { applyEvidence, type PublicPage } from "./evidence";
 import { contactNeedsVerification, dossierPeople } from "./dossier-presentation";
+import { disclosedDossier } from "./disclosures";
 
 export function auditContactFields(
   dossier: Dossier,
@@ -38,12 +39,25 @@ export function auditContactFields(
     hasChannel(pendingChannels, true, email),
     hasChannel(pendingChannels, true, phone),
   ];
+  const display = disclosedDossier(dossier);
+  const displayedPeople = dossierPeople(display);
+  const displayChannels = display.contacts.filter(c => c.status.startsWith("来源已披露"));
+  const disclosed = [
+    !!display.website,
+    hasChannel(displayChannels, false, email),
+    !!display.addresses.length,
+    !!displayedPeople.length,
+    displayedPeople.some((p) => !!p.role),
+    hasChannel(displayChannels, true, email),
+    hasChannel(displayChannels, true, phone),
+  ];
   const unreported = { outcome: "未完成" as const, detail: "该轮未回传此字段的核查明细", attempts: [] };
   return contactFields.map((field, i) => {
     const stages = [first && (first[field] ?? unreported), second && (second[field] ?? unreported)];
     const outcomes = stages.map((stage) => stage?.outcome);
     const status = verified[i]
       ? "已核实"
+      : disclosed[i] ? "来源已披露"
       : leads[i] || outcomes.includes("找到线索")
         ? "有线索待核实"
         : (outcomes[1] ?? outcomes[0]) === "已查未找到"
@@ -80,7 +94,10 @@ export function companySources(
     submission.website,
     ...submission.facts.map((f) => f.sourceUrl),
     ...submission.addresses.map((a) => a.sourceUrl),
+    ...(submission.disclosures ?? []).map((item) => item.sourceUrl),
+    ...(submission.projectSignals ?? []).map((signal) => signal.sourceUrl),
     candidate.website,
+    candidate.lead?.sourceUrl ?? "",
     submission.opportunityBasis?.sourceUrl ?? "",
     ...(
       candidate.reason.match(/https?:\/\/[^\s<>"'`\[\]【】。，；、（）]+/giu) ??
@@ -125,6 +142,12 @@ export function mergeContactFollowup(
       (!!reviewUrl(extra.websiteEvidence.sourceUrl) && !!extra.websiteEvidence.quote.trim()));
   return {
     ...first,
+    disclosures: [...(first.disclosures ?? []), ...(extra.disclosures ?? [])],
+    sourceReads: [...(first.sourceReads ?? []), ...extra.reviews],
+    websiteReceipts: [
+      { url: first.website, ...first.websiteEvidence },
+      { url: extra.website, ...extra.websiteEvidence },
+    ].filter(item => item.url && item.sourceUrl && item.quote),
     website: verified.website || (useWebsite ? extra.website : first.website),
     websiteEvidence: (verified.website && verified.websiteEvidence) ||
       (useWebsite ? extra.websiteEvidence : first.websiteEvidence),
@@ -151,6 +174,10 @@ export function mergeContactFollowup(
       extra.addresses.filter((a) => reviewUrl(a.sourceUrl) && a.address.trim()),
       (a) => [a.type, a.address, a.sourceUrl],
     ),
+    projectSignals: first.projectSignals || extra.projectSignals
+      ? join(first.projectSignals ?? [], extra.projectSignals ?? [],
+          (item) => [item.projectId || item.project, item.location, item.scope, item.stage, item.sourceUrl, item.quote])
+      : undefined,
   };
 }
 

@@ -27,6 +27,10 @@
 
 开发路线为自主开发，借鉴参考项目的研究分阶段、信息补全、后台任务和结果展示思路。设计文档保留完整目标；当前实现范围、验证证据及后续缺口以运行说明逐项列明。
 
+## 恢复本机工作台
+
+在项目根目录运行 `npm run start:workbench`。它使用 `.env` 中的局域网地址、原有站点库、核心库、执行器目录和本机凭据文件，按原端口启动网页与执行器。已经运行时可以再次执行该命令检查健康状态。启动日志位于 `data/web-demo-validation/logs`。
+
 ## 直接运行核心流程
 
 需要 Node.js 24 和已登录的 Codex CLI。使用[initiative-customer-explore](.agents/skills/initiative-customer-explore/SKILL.md)或运行以下命令。任务 JSON 需要 `country`、`type` 和 `product`。

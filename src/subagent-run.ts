@@ -1,6 +1,9 @@
 import { open, readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { policyRejection } from "./agent-policy";
+
+export const companyCheckpointPrefix = "AGICO_CONTACT_CHECKPOINT\n";
 
 type TrackEvent = (kind: string, message: string, data: unknown) => void;
 
@@ -26,6 +29,7 @@ export function trackSubagent(
     "sessions",
   ),
   expected?: { model: string; effort: string },
+  filtered = false,
 ) {
   const checked = new Set<string>();
   const children = new Map<
@@ -39,6 +43,7 @@ export function trackSubagent(
   >();
   const floor = new Date(started.getTime() - 5000);
   let parent: string | undefined;
+  let checkpoint: unknown;
   return {
     setParent(id: string) {
       parent = id;
@@ -134,6 +139,10 @@ export function trackSubagent(
             }
           }
           if (type !== "event_msg") continue;
+          if (payload.type === "task_complete" || payload.type === "error") {
+            const refusal = policyRejection(payload.error ?? payload);
+            if (refusal) throw refusal;
+          }
           if (
             payload.type === "task_complete" &&
             typeof payload.last_agent_message === "string"
@@ -141,17 +150,32 @@ export function trackSubagent(
             child.result = payload.last_agent_message;
           if (payload.type !== "item_completed") continue;
           const item = payload.item;
-          const publicWeb =
+          if (child.configurationVerified && child.searches &&
+              item?.type === "AgentMessage" && item.phase === "commentary") {
+            const message = (item.content ?? []).filter((part: { type?: string }) => part.type === "text")
+              .map((part: { text: string }) => part.text).join("").trimStart();
+            if (message.startsWith(companyCheckpointPrefix)) {
+              try { checkpoint = parseSubagentResult(message.slice(companyCheckpointPrefix.length)); }
+              catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+            }
+          }
+          const gateway = filtered && item?.type === "McpToolCall" && item.server === "agico_public" &&
+            ["search_public", "read_public"].includes(item.tool);
+          const publicWeb = !filtered &&
             item?.type === "McpToolCall" &&
             item.server === "codex_apps" &&
             item.tool === "search_service.web_run";
+          if (filtered && (item?.type === "WebSearch" || item?.kind === "web.search"))
+            throw Error("过滤模式的背调不得使用原生搜索");
           if (
             item?.type === "WebSearch" ||
             item?.kind === "web.search" ||
-            publicWeb
+            publicWeb || gateway
           ) {
-            child.searches++;
-            record("search", item.query || "子代理网页检索", {
+            const success = !gateway || (item.status === "completed" && !item.result?.isError);
+            if (success) child.searches++;
+            record(success ? "search" : "source_tool_error",
+              success ? item.query || "子代理网页检索" : "子代理公开资料网关本次调用未完成", {
               action: publicWeb
                 ? {
                     type: "publicWeb",
@@ -170,7 +194,7 @@ export function trackSubagent(
             });
           }
           if (
-            !publicWeb &&
+            !publicWeb && !gateway &&
             ["CommandExecution", "FileChange", "McpToolCall"].includes(
               item?.type,
             )
@@ -179,6 +203,7 @@ export function trackSubagent(
         }
       }
     },
+    checkpoint: () => checkpoint,
     result(requireSearch: boolean) {
       const [child] = children.values();
       if (!child?.result) throw Error("未收到已完成的原生背调子代理回执");

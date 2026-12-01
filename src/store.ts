@@ -1,17 +1,14 @@
 import { randomUUID, createHash } from "node:crypto";
 import { archiveResearchCandidates, type DB } from "./db";
+import { hostname, legalName, mergeDossiers, normalized, registration, sameEntity } from "./company-identity";
 import {
   inputSchema,
   validateDossier,
   type Dossier,
   type ResearchSubmission,
   type ContactFollowup,
+  type ResearchInput,
 } from "./domain";
-const normalized = (s: string) =>
-  s
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, "");
 const regionAliases = new Map<string, string>();
 for (let a = 65; a <= 90; a++)
   for (let b = 65; b <= 90; b++) {
@@ -29,15 +26,9 @@ for (let a = 65; a <= 90; a++)
 const region = (s: string) => regionAliases.get(normalized(s)) || normalized(s);
 const cleanEventText = (value: string) =>
   value.replaceAll("\0", "").toWellFormed();
-const hostname = (s: string) => {
-  try {
-    return new URL(s).hostname.replace(/^www\./, "").toLowerCase();
-  } catch {
-    return "";
-  }
-};
 export class Store {
   private pendingSubmissions = Promise.resolve();
+  private pendingDossiers = Promise.resolve();
 
   constructor(public db: DB) {}
   async submission(id: string, candidate: string) {
@@ -51,13 +42,20 @@ export class Store {
     id: string,
     candidate: string,
     value: ResearchSubmission,
+    company?: string,
   ) {
     const json = JSON.stringify(value, (_, v) =>
       typeof v === "string" ? cleanEventText(v) : v,
     );
     await this.db.query(
-      "INSERT INTO research_submissions(run_id,candidate_name,submission) VALUES($1,$2,$3) ON CONFLICT(run_id,candidate_name) DO NOTHING",
-      [id, candidate, json],
+      `WITH archived AS (
+        INSERT INTO research_submissions(run_id,candidate_name,submission) VALUES($1,$2,$3)
+        ON CONFLICT(run_id,candidate_name) DO NOTHING RETURNING run_id
+      )
+      INSERT INTO events(run_id,kind,message,payload)
+      SELECT run_id,'first_round_submitted',$4,$5 FROM archived WHERE $4::text IS NOT NULL`,
+      [id, candidate, json, company ? cleanEventText(`${company} · 首轮调查已交卷`) : null,
+        company ? JSON.stringify({company: cleanEventText(company), candidateKey: cleanEventText(candidate), data: null}) : null],
     );
   }
   async contactFollowup(id: string, candidate: string) {
@@ -140,10 +138,45 @@ export class Store {
     );
     return submission;
   }
+  async ensureRun(id: string, input: ResearchInput, parentId?: string | null) {
+    await this.db.query(
+      `WITH parent AS (
+        SELECT * FROM runs WHERE id=$4 AND input=$3::jsonb AND status IN ('partial','failed','cancelled')
+      ), created AS (
+        INSERT INTO runs(id,request_key,input,parent_id,checkpoint,resume_count)
+        VALUES($1,$2,$3,$4,COALESCE((SELECT checkpoint FROM parent),'{}'::jsonb),
+          COALESCE((SELECT resume_count + 1 FROM parent),0))
+        ON CONFLICT(id) DO NOTHING RETURNING id
+      ), copied_versions AS (
+        INSERT INTO versions(id,company_id,run_id,dossier,created_at)
+        SELECT gen_random_uuid()::text,v.company_id,c.id,v.dossier,v.created_at
+        FROM parent p JOIN run_customers rc ON rc.run_id=p.id
+        JOIN versions v ON v.id=rc.version_id CROSS JOIN created c RETURNING id,company_id,run_id
+      ), copied_cards AS (
+        INSERT INTO run_customers(run_id,company_id,version_id,relation)
+        SELECT run_id,company_id,id,'复用' FROM copied_versions
+      ), copied_receipts AS (
+        INSERT INTO research_submissions(run_id,candidate_name,submission,received_at,contact_followup)
+        SELECT c.id,s.candidate_name,s.submission,s.received_at,s.contact_followup
+        FROM parent p JOIN research_submissions s ON s.run_id=p.id CROSS JOIN created c
+      ), copied_candidates AS (
+        INSERT INTO research_candidates(run_id,name,website,reason,discovered_at)
+        SELECT c.id,s.name,s.website,s.reason,s.discovered_at
+        FROM parent p JOIN research_candidates s ON s.run_id=p.id CROSS JOIN created c
+      )
+      INSERT INTO events(run_id,kind,message,payload,created_at)
+      SELECT c.id,e.kind,e.message,e.payload,e.created_at
+      FROM parent p JOIN events e ON e.run_id=p.id CROSS JOIN created c
+      WHERE e.kind IN ('codex','discovery_attempt_error','discovery_stopped','discovery','first_round_submitted',
+        'source_review','source_review_error','excluded','customer')
+      ORDER BY e.id`,
+      [id, `web:${id}`, JSON.stringify(input), parentId ?? null],
+    );
+  }
   async listRuns(summary = false) {
     return (
       await this.db.query(
-        `SELECT ${summary ? "id,input,status,stage,created_at,updated_at" : "*"} FROM runs ORDER BY created_at DESC LIMIT 100`,
+        `SELECT ${summary ? "id,input,status,stage,created_at,updated_at,resume_count" : "*"} FROM runs ORDER BY created_at DESC LIMIT 100`,
       )
     ).rows;
   }
@@ -230,33 +263,35 @@ export class Store {
       )
     ).rows;
   }
-  async save(id: string, value: unknown) {
-    const d = validateDossier(value),
-      domain = hostname(d.website);
+  save(id: string, value: unknown) {
+    const write = this.pendingDossiers.then(() => this.saveDossier(id, value));
+    this.pendingDossiers = write.then(() => {}, () => {});
+    return write;
+  }
+  private async saveDossier(id: string, value: unknown) {
+    let d = validateDossier(value);
+    const registrationKey = registration(d);
     let key = createHash("sha256")
       .update(
-        `${region(d.country)}|${normalized(d.name)}|${domain || normalized(d.city)}`,
+        `${region(d.country)}|${registrationKey || [legalName(d.name), normalized(d.city) || hostname(d.website)].join("|")}`,
       )
       .digest("hex");
     const existing: any[] = await this.cards();
-    const names = [d.name, ...d.aliases].map(normalized);
     const matches = existing.filter(
       (c) =>
         region(c.dossier.country) === region(d.country) &&
-        domain &&
-        hostname(c.dossier.website) === domain &&
-        [c.dossier.name, ...c.dossier.aliases]
-          .map(normalized)
-          .some((name: string) => names.includes(name)),
+        sameEntity(c.dossier, d),
     );
-    if (matches.length === 1) {
+    const registered = registrationKey && matches.filter(c => registration(c.dossier) === registrationKey);
+    const same = registered && registered.length === 1 ? registered[0] : matches.length === 1 ? matches[0] : undefined;
+    if (same) {
       const found = await this.db.query<any>(
         "SELECT identity_key FROM companies WHERE id=$1",
-        [matches[0].id],
+        [same.id],
       );
       key = found.rows[0].identity_key;
+      if (same.run_id === id) d = validateDossier(mergeDossiers(same.dossier, d));
     }
-    // 同域不合并不同企业；保守名称+国家键，别名/同名冲突保留待复核。
     const company = randomUUID(),
       version = randomUUID();
     const result = await this.db.query<any>(
@@ -266,6 +301,7 @@ export class Store {
     await this.event(id, "customer", `保存客户：${d.name}`, {
       companyId: result.rows[0].company_id,
       depth: d.depth,
+      merged: Boolean(same?.run_id === id),
     });
     return result.rows[0];
   }

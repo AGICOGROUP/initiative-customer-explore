@@ -1,10 +1,12 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
 import { customerGrade } from "../src/customer-grade";
+import { disclosedDossier, disclosureLabel } from "../src/disclosures";
 import {
   contactNeedsVerification,
   contactPriority,
   dossierPeople,
+  pendingContactLabel,
   profileTags,
   recentOperatingFact,
 } from "../src/dossier-presentation";
@@ -96,6 +98,7 @@ export default function Home() {
     [busy, setBusy] = useState(false);
   const lastSubmission = useRef<{ key: string; input: string } | null>(null);
   const currentTab = useRef(tab);
+  const selectedResume = runs.find(run => run.id === selected)?.resume_count ?? 0;
   const [form, setForm] = useState({
     country: "",
     type: "",
@@ -228,7 +231,7 @@ export default function Home() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [selected]);
+  }, [selected, selectedResume]);
   const selectedResult = result?.run.id === selected ? result : null;
   const isInterrupted =
     health?.remote &&
@@ -287,9 +290,17 @@ export default function Home() {
       <p>{String(value || "尚未查明")}</p>
     </section>
   );
-  const detailPeople = detail ? dossierPeople(detail.dossier) : [];
+  const detailDossier = detail ? disclosedDossier(detail.dossier) : undefined;
+  const detailPeople = detailDossier ? dossierPeople(detailDossier) : [];
+  const detailDisclosures = detailDossier?.disclosures ?? [];
+  const detailWebsiteDisclosure = !detail?.dossier.website && detailDisclosures.find(item =>
+    ["website", "brandWebsite"].includes(item.field) && item.value === detailDossier?.website);
+  const detailPurchase: Dossier["purchaseAssessment"] = detail?.dossier.purchaseAssessment;
+  const detailProjects: NonNullable<Dossier["projectSignals"]> = detail?.dossier.projectSignals ?? [];
+  const detailPendingProjects: NonNullable<Dossier["unverifiedProjectSignals"]> =
+    detail?.dossier.unverifiedProjectSignals ?? [];
   const detailActivity = detail && recentOperatingFact(detail.dossier);
-  const detailContacts: Dossier["contacts"] = detail?.dossier.contacts ?? [];
+  const detailContacts: Dossier["contacts"] = detailDossier?.contacts ?? [];
   const pendingContacts: Dossier["contacts"] = [
     ...(detail?.dossier.unverifiedContacts ?? []),
     ...detailContacts.filter(contactNeedsVerification),
@@ -660,12 +671,19 @@ export default function Home() {
                   </p>
                 )}
                 {result.progress && result.cards.length > 0 && (
+                  <p className="note">去重计入目标 {result.progress.eligible}/{result.run.input.target} 家
+                    {" · "}已匹配 {result.progress.matched} 家{" · "}首轮筛除 {result.progress.excludedAfterFirst} 家
+                    {" · "}建档后排除 {result.progress.excludedInDossiers} 家
+                    {" · "}档案重复差额 {result.progress.duplicatesInDossiers} 家
+                  </p>
+                )}
+                {result.progress && result.cards.length > 0 && (
                   <p className="note">
                     档案证据有缺口 {result.progress.evidence.dossiersWithGaps}{" "}
-                    家{" · "}官网待核或未找到{" "}
-                    {result.progress.evidence.websiteMissing} 家{" · "}
-                    无已核个人直联{" "}
-                    {result.progress.evidence.noVerifiedDirectContact} 家
+                    家{" · "}暂无可展示官网 {result.progress.evidence.websiteMissing} 家
+                    （独立核实 {result.progress.evidence.websiteIndependentlyVerified} 家）
+                    {" · "}暂无可展示个人直联 {result.progress.evidence.noDirectContact} 家
+                    （独立核实 {result.cards.length - result.progress.evidence.noVerifiedDirectContact} 家）
                   </p>
                 )}
                 {result.progress?.secondInterrupted?.map(
@@ -788,18 +806,20 @@ export default function Home() {
                 value={grade}
                 onChange={(e) => setGrade(e.target.value)}
               >
-                <option value="">全部客户等级</option>
-                {["AA", "A", "B", "C", "C1"].map((g) => (
+                <option value="">全部企业初评</option>
+                {["AA", "A", "B", "C", "C1", "未评级"].map((g) => (
                   <option key={g}>{g}</option>
                 ))}
               </select>
             </div>
             <div className={tab === "tasks" ? "cards task-cards" : "cards"}>
               {shown.map((c: Row) => {
-                const d: Dossier = c.dossier;
+                const d = disclosedDossier(c.dossier);
+                const siteDisclosure = !c.dossier.website && d.disclosures?.find(item =>
+                  ["website", "brandWebsite"].includes(item.field) && item.value === d.website);
                 const gradeLabel = customerGrade(d);
                 const hasEvidenceGap = d.depth !== "complete" || d.gaps.length > 0 ||
-                  d.fieldAudit?.some((item) => item.status !== "已核实");
+                  d.fieldAudit?.some((item) => !["已核实", "来源已披露"].includes(item.status));
                 const contacts: Dossier["contacts"] = d.contacts;
                 const keyContact = dossierPeople(d)[0];
                 const contactText = keyContact
@@ -830,7 +850,7 @@ export default function Home() {
                       <span
                         className="task-customer-grade"
                         data-grade={gradeLabel}
-                        title={`客户等级 ${gradeLabel}`}
+                        title={`${d.enterpriseRating ? "企业初评" : "历史等级"} ${gradeLabel}`}
                       >
                         {gradeLabel}
                       </span>
@@ -848,7 +868,7 @@ export default function Home() {
                           </span>
                         </div>
                         <span className="score">
-                          {d.score ?? "—"}
+                          {(d.projectRating ? d.purchaseAssessment?.score : d.score) ?? "—"}
                           <small>/ 9</small>
                         </span>
                         <button
@@ -872,20 +892,24 @@ export default function Home() {
                           <div className="task-customer-channels">
                             <span>
                               <b>官网</b> <Link url={d.website} />
+                              {siteDisclosure && <> · {disclosureLabel(siteDisclosure)}</>}
                             </span>
                             {d.addresses[0] && (
-                              <span><b>地址</b> {d.addresses[0].address}</span>
+                              <span><b>地址</b> {d.addresses[0].address}
+                                {d.addresses[0].type.startsWith("来源已披露") && " · 来源已披露"}
+                              </span>
                             )}
                             <span>
                               <b>联系</b>{" "}
                               {channel
                                 ? [channel.role, channel.channel]
                                     .filter(Boolean)
-                                    .join(" · ")
+                                    .join(" · ") + (channel.status.startsWith("来源已披露") ? " · 来源已披露" : "")
                                 : "暂无已核实的业务联系渠道"}
                             </span>
                             <span>
                               <b>关键联系人</b> {contactText}
+                              {keyContact?.channels.some(item => item.status.startsWith("来源已披露")) && " · 直联由来源披露"}
                               {keyContact && !keyContact.channels.length
                                 ? " · 无已核实直联"
                                 : ""}
@@ -909,7 +933,7 @@ export default function Home() {
                         {d.country} / {d.city || "城市待核实"}
                       </small>
                       <span className="score">
-                        {d.score ?? "—"}
+                        {(d.projectRating ? d.purchaseAssessment?.score : d.score) ?? "—"}
                         <small>/ 9</small>
                       </span>
                     </div>
@@ -998,15 +1022,16 @@ export default function Home() {
               <small>COMPANY DOSSIER / {detail.id}</small>
               <h1>{detail.dossier.name}</h1>
               <p>
-                官网 <Link url={detail.dossier.website} />
-                {detail.dossier.website &&
-                  detail.dossier.websiteEvidence?.sourceUrl && (
+                官网 <Link url={detailDossier?.website ?? ""} />
+                {detailWebsiteDisclosure && <> · {disclosureLabel(detailWebsiteDisclosure)}</>}
+                {detailDossier?.website &&
+                  detailDossier.websiteEvidence?.sourceUrl && (
                     <>
                       {" "}
                       ·{" "}
                       <Link
-                        url={detail.dossier.websiteEvidence.sourceUrl}
-                        label="官网归属依据"
+                        url={detailDossier.websiteEvidence.sourceUrl}
+                        label={detailWebsiteDisclosure ? "披露原文" : "官网归属依据"}
                       />
                     </>
                   )}
@@ -1017,8 +1042,13 @@ export default function Home() {
                   {detail.profile?.type}
                 </small>
               </p>
+              {detailDossier?.otherWebsites?.map(item => (
+                <p key={item.url}>同法人其他已核网站 <Link url={item.url} />{" "}
+                  <Link url={item.sourceUrl} label="出处" />
+                </p>
+              ))}
               <div className="tags">
-                <span className="tag">{customerGrade(detail.dossier)}</span>
+                <span className="tag">{detail.dossier.enterpriseRating ? "企业初评 " : ""}{customerGrade(detail.dossier)}</span>
                 {profileTags(detail.dossier.tags).map((t) => (
                   <span className="tag" key={t}>
                     {t}
@@ -1033,7 +1063,40 @@ export default function Home() {
                 ["procurementRole", "采购角色"],
                 ["opportunity", "机会与推断"],
                 ["suggestion", "开发建议"],
-              ].map(([k, l]) => field(k, l, detail.dossier[k]))}
+              ].map(([k, l]) => field(k, l, detailDossier?.[k as keyof Dossier]))}
+              {detailDisclosures.filter(item => item.field === "business" || item.field === "size").map(item => (
+                <p key={item.field + item.value}>{item.value} · {disclosureLabel(item)}{" "}
+                  <Link url={item.sourceUrl} label="披露原文" />
+                </p>
+              ))}
+              {detailPurchase && (
+                <section className="detail-field">
+                  <h3>采购可能性</h3>
+                  <p>
+                    {({ open: "已核实开放询价", project: "项目级线索",
+                      observation: "装机观察 / 暂无具体项目", excluded: "暂缓 / 排除" })[detailPurchase.category]}
+                    {" · "}{detailPurchase.score === null ? "未评" : `${detailPurchase.score}/9`}
+                  </p>
+                  <p>{detailPurchase.explanation}</p>
+                  {detailPurchase.focus?.nextQuestion && <p>下一步核实 · {detailPurchase.focus.nextQuestion}</p>}
+                  {detailProjects.map((project, i) => (
+                    <p key={i}>
+                      {[project.eventDate || (project.sourceDate ? `发布 ${project.sourceDate} · 事件日期待核` : "事件日期待核"),
+                        project.projectId, project.project, project.location, project.equipment,
+                        project.verificationNote]
+                        .filter(Boolean).join(" · ")}{" "}
+                      <Link url={project.sourceUrl} label="项目原文" />
+                    </p>
+                  ))}
+                  {detailPendingProjects.map((project, i) => (
+                    <p key={i}>
+                      {["项目待核", project.projectId, project.project, project.location,
+                        project.verificationNote, project.nextQuestion].filter(Boolean).join(" · ")}{" "}
+                      <Link url={project.sourceUrl} label="待核出处" />
+                    </p>
+                  ))}
+                </section>
+              )}
               <section className="detail-field">
                 <h3>相关业务活跃</h3>
                 {detailActivity ? (
@@ -1045,19 +1108,28 @@ export default function Home() {
                   <p>不活跃 · 本轮未核到近 24 个月的相关经营证据</p>
                 )}
               </section>
-              <h2>已核实人员</h2>
+              <h2>人员与公开工作直联</h2>
               {detailPeople.length ? (
                 detailPeople.map((person) => (
                   <div key={person.name}>
                     <p>
-                      {person.name} · {person.role || "职位待核实"} ·{" "}
+                      {person.name} · {person.role || "职位待核实"}
+                      {person.role && detailDisclosures.some(item => item.field === "role" &&
+                        item.name === person.name && item.value === person.role && item.sourceUrl === person.sourceUrl) &&
+                        "（职位由来源披露）"} ·{" "}
                       {person.channels.length ? "有公开个人渠道" : "个人直联未核实"}{" "}
-                      <Link url={person.sourceUrl} label="人员出处" />
+                      <Link url={person.sourceUrl} label={detailDisclosures.some(item => item.field === "person" &&
+                        item.value === person.name && item.sourceUrl === person.sourceUrl) ? "来源已披露" : "人员出处"} />
                     </p>
                     {person.channels.map((c, i) => (
                       <p key={i}>
                         {c.channel.includes("@") ? "个人工作邮箱" : c.channel.startsWith("http") ? "公开职业渠道" : "个人工作电话"} · {c.channel}{" "}
                         <Link url={c.sourceUrl} label="渠道出处" />
+                        {c.status.startsWith("来源已披露") && <>
+                          {" · "}{detailDisclosures.find(item => item.value === c.channel && item.name === c.name)?.purpose}
+                          {" · "}{detailDisclosures.find(item => item.value === c.channel && item.name === c.name)?.date}
+                          {" · "}{c.status}
+                        </>}
                       </p>
                     ))}
                   </div>
@@ -1065,8 +1137,8 @@ export default function Home() {
               ) : (
                 <p>尚未核实人员</p>
               )}
-              <h2>已核实地址与联系渠道</h2>
-              {detail.dossier.addresses.map((a: any, i: number) => (
+              <h2>公司地址与企业渠道</h2>
+              {detailDossier?.addresses.map((a, i) => (
                 <p key={i}>
                   {a.type} · {a.address} <Link url={a.sourceUrl} label="出处" />
                 </p>
@@ -1079,6 +1151,9 @@ export default function Home() {
                     <br />
                     <small>
                       {c.status}
+                      {detailDisclosures.filter(item => item.field === "office" && item.value === c.channel && item.name === c.name)
+                        .map(item => [item.scope === "brand" ? "品牌渠道・法人归属待确认" : "", item.purpose, item.date]
+                          .filter(Boolean).map(value => " · " + value).join("")).join("")}
                       {contactPriority(c) === 3 ? " · 专项事务渠道" : ""}
                     </small>{" "}
                     <Link url={c.sourceUrl} label="来源" />
@@ -1142,7 +1217,7 @@ export default function Home() {
                   ))}
                   {pendingContacts.map((c: any, i: number) => (
                     <p key={i}>
-                      联系渠道待核实 ·{" "}
+                      {pendingContactLabel(c)} ·{" "}
                       {[c.name, c.role, c.channel].filter(Boolean).join(" · ")}{" "}
                       {c.status && <small> · {c.status} </small>}
                       <Link url={c.sourceUrl} label="线索来源" />
@@ -1150,16 +1225,32 @@ export default function Home() {
                   ))}
                 </section>
               )}
-              <h2>评价依据</h2>
-              <p>
-                {detail.dossier.score ?? "待评估"} / 9 ·{" "}
-                {customerGrade(detail.dossier)}
-              </p>
-              <ul>
-                {detail.dossier.reasons.map((r: string, i: number) => (
-                  <li key={i}>{r}</li>
-                ))}
-              </ul>
+              {detail.dossier.enterpriseRating && (
+                <section className="detail-field">
+                  <h3>企业初评 · {detail.dossier.enterpriseRating.grade} · 待人工复评</h3>
+                  <p>{detail.dossier.enterpriseRating.reason}</p>
+                  {detailDossier?.enterpriseRating?.sources.map((url, i) => <p key={url}>
+                    <Link url={url} label={`初评出处 ${i + 1}`} />
+                  </p>)}
+                </section>
+              )}
+              <h2>{detail.dossier.projectRating ? "项目价值与履约置信" : "历史开发评级依据"}</h2>
+              {detail.dossier.projectRating ? (
+                <>
+                  <p>项目评级 {detail.dossier.projectRating.grade} · 价值 V {detail.dossier.projectRating.value ?? "未评"} · 履约置信 C {detail.dossier.projectRating.confidence ?? "未评"}</p>
+                  <ul>
+                    <li>{detail.dossier.projectRating.valueReason}</li>
+                    <li>{detail.dossier.projectRating.confidenceReason}</li>
+                  </ul>
+                </>
+              ) : (
+                <>
+                  <p>{detail.dossier.score ?? "待评估"} / 9 · {customerGrade(detail.dossier)}</p>
+                  <ul>
+                    {detail.dossier.reasons.map((r: string, i: number) => <li key={i}>{r}</li>)}
+                  </ul>
+                </>
+              )}
               <h2>事实、推断与来源</h2>
               {detail.dossier.facts.map((f: any, i: number) => (
                 <div className="evidence" key={i}>

@@ -9,6 +9,7 @@ export interface DB {
     args?: unknown[],
   ): Promise<{ rows: T[] }>;
   close(): Promise<void>;
+  transaction?<T>(work: (db: Pick<DB, "query">) => Promise<T>): Promise<T>;
 }
 export async function openDB(
   location = process.env.DATABASE_URL || path.resolve("data/postgres"),
@@ -34,6 +35,9 @@ export async function openDB(
   return {
     query: async (sql, args) => db.query(sql, args) as never,
     close: () => db.close(),
+    transaction: (work) => db.transaction((tx) => work({
+      query: async (sql, args) => tx.query(sql, args) as never,
+    })),
   };
 }
 export async function migrate(db: DB) {
@@ -57,6 +61,7 @@ export async function migrate(db: DB) {
       PRIMARY KEY(run_id,candidate_name)
     )`,
     "ALTER TABLE research_submissions ADD COLUMN IF NOT EXISTS contact_followup jsonb",
+    "ALTER TABLE runs ADD COLUMN IF NOT EXISTS resume_count integer NOT NULL DEFAULT 0",
   ];
   for (const s of sql) await db.query(s);
   await archiveResearchCandidates(db);
@@ -65,7 +70,9 @@ export async function migrate(db: DB) {
 export async function archiveResearchCandidates(db: DB, runId?: string) {
   await db.query(
     `INSERT INTO research_candidates(run_id,name,website,reason,discovered_at)
-     SELECT r.id, btrim(c->>'name'), COALESCE(c->>'website',''), COALESCE(c->>'reason',''), r.updated_at
+     SELECT r.id, btrim(c->>'name') || CASE WHEN btrim(COALESCE(c->>'location','')) <> ''
+       THEN ' @ ' || btrim(c->>'location') ELSE '' END,
+       COALESCE(c->>'website',''), COALESCE(c->>'reason',''), r.updated_at
      FROM runs r CROSS JOIN LATERAL jsonb_array_elements(
        CASE WHEN jsonb_typeof(r.checkpoint->'discovery'->'candidates')='array'
             THEN r.checkpoint->'discovery'->'candidates' ELSE '[]'::jsonb END

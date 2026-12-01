@@ -1,5 +1,7 @@
 import type { Dossier } from "./domain";
 import { dossierPeople } from "./dossier-presentation";
+import { disclosedDossier } from "./disclosures";
+import { uniqueEligibleDossiers } from "./company-identity";
 
 type Event = {
   kind: string;
@@ -27,7 +29,8 @@ export function researchProgress(
   const investigationFailures = new Set<string>();
   for (const event of events) {
     const payload = object(event.payload);
-    const company = typeof payload.company === "string" ? payload.company : "";
+    const name = typeof payload.company === "string" ? payload.company : "";
+    const company = typeof payload.candidateKey === "string" ? payload.candidateKey : name;
     if (event.kind === "discovery") {
       if (typeof payload.count === "number") discovered = payload.count;
       if (typeof payload.failedBatches === "number")
@@ -43,8 +46,9 @@ export function researchProgress(
       event.kind === "excluded" &&
       typeof payload.candidateName === "string"
     ) {
-      first.add(payload.candidateName);
-      excluded.add(payload.candidateName);
+      const key = typeof payload.candidateKey === "string" ? payload.candidateKey : payload.candidateName;
+      first.add(key);
+      excluded.add(key);
     } else if (company && event.kind === "first_round_submitted") {
       first.add(company);
     } else if (company && event.kind === "source_review") {
@@ -65,9 +69,18 @@ export function researchProgress(
     }
   }
   const dossiers = cards.map(({ dossier }) => dossier);
+  const eligible = uniqueEligibleDossiers(dossiers).length;
+  const excludedInDossiers = dossiers.filter(d => d.match === "excluded").length;
+  const display = dossiers.map(disclosedDossier);
+  const hasDirect = (d: Dossier) => dossierPeople(d).some(p => p.channels.some(c =>
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$|^\+?[\d ().–-]{7,}$/u.test(c.channel.trim())));
   return {
     discovered,
     saved: dossiers.length || saved.size,
+    eligible,
+    excludedInDossiers,
+    duplicatesInDossiers: dossiers.length - excludedInDossiers - eligible,
+    matched: dossiers.filter(d => d.match === "matched").length,
     firstSubmitted: first.size || null,
     secondCompleted: first.size ? second.size : null,
     excludedAfterFirst: excluded.size,
@@ -80,20 +93,13 @@ export function researchProgress(
     evidence: {
       dossiersWithGaps: dossiers.filter(
         (d) => d.depth === "incomplete" || d.gaps.length > 0 ||
-          d.fieldAudit?.some((item) => item.status !== "已核实"),
+          d.fieldAudit?.some((item) => !["已核实", "来源已披露"].includes(item.status)),
       ).length,
       pendingMatch: dossiers.filter((d) => d.match === "pending").length,
-      websiteMissing: dossiers.filter((d) => !d.website).length,
-      noVerifiedDirectContact: dossiers.filter(
-        (d) =>
-          !dossierPeople(d).some((p) =>
-            p.channels.some((c) =>
-              /^[^\s@]+@[^\s@]+\.[^\s@]+$|^\+?[\d ().–-]{7,}$/u.test(
-                c.channel.trim(),
-              ),
-            ),
-          ),
-      ).length,
+      websiteMissing: display.filter(d => !d.website).length,
+      websiteIndependentlyVerified: dossiers.filter(d => !!d.website).length,
+      noDirectContact: display.filter(d => !hasDirect(d)).length,
+      noVerifiedDirectContact: dossiers.filter(d => !hasDirect(d)).length,
     },
   };
 }

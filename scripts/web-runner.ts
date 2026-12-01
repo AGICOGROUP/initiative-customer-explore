@@ -13,6 +13,7 @@ import { remoteResult } from "../src/remote-runs";
 import { Store } from "../src/store";
 import { researchTimeoutMs, Worker } from "../src/worker";
 import type { RunnerProgress } from "../src/runner-watchdog";
+import { historicalResearchRun } from "../src/historical-research/version";
 
 type Claim = {
   id: string;
@@ -20,6 +21,7 @@ type Claim = {
   attempt: number;
   last_seq: number;
   cancel_requested: boolean;
+  parent_id?: string | null;
 };
 const site = new URL(process.env.AGICO_WEB_URL || "http://127.0.0.1:3100");
 const token = process.env.AGICO_RUNNER_TOKEN || "";
@@ -116,7 +118,6 @@ async function runTask(owner: string, task: Claim) {
   if (!/^[a-f0-9-]{36}$/.test(id)) throw Error("任务编号无效");
   const input = inputSchema.parse(task.input);
   const folder = join(dataDir, id);
-  await mkdir(folder, { recursive: true });
   const db = await openDB(dbPath);
   let activeWorker: Worker | undefined;
   const onStop = () => activeWorker?.controller?.abort();
@@ -124,10 +125,8 @@ async function runTask(owner: string, task: Claim) {
   try {
     await migrate(db);
     const store = new Store(db);
-    await db.query(
-      "INSERT INTO runs(id,request_key,input) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING",
-      [id, `web:${id}`, JSON.stringify(input)],
-    );
+    await store.ensureRun(id, input, task.parent_id);
+    await mkdir(folder, { recursive: true });
     const local = await store.run(id);
     if (
       Object.entries(input).some(([key, value]) => local.input[key] !== value)
@@ -228,11 +227,8 @@ async function runTask(owner: string, task: Claim) {
         stop.signal.aborted ||
         (state.error instanceof RequestError && state.error.status === 409)
       ) {
-        if (["partial", "failed"].includes((await store.run(id)).status))
-          await db.query(
-            "UPDATE runs SET status='queued',stage='等待从检查点恢复' WHERE id=$1",
-            [id],
-          );
+        // Worker keeps an interrupted run resumable. Finished, expired or
+        // cancelled runs keep their local result for delivery on next claim.
         if (state.error) throw state.error;
         return;
       }
@@ -264,14 +260,18 @@ async function runTask(owner: string, task: Claim) {
         if (cards.length || ["completed", "partial"].includes(run.status)) {
           const snapshot = join(folder, "cards.json");
           const workbook = join(folder, "customers.xlsx");
+          const events = (await db.query(
+            "SELECT kind,message,payload FROM events WHERE run_id=$1 AND kind IN ('first_round_submitted','excluded') ORDER BY id",
+            [id],
+          )).rows;
           await writeFile(
             snapshot,
-            JSON.stringify({ cards, deliverySnapshot: true }),
+            JSON.stringify({ run: { id, input: run.input, updated_at: run.updated_at }, cards, events, deliverySnapshot: true }),
             "utf8",
           );
           await promisify(execFile)(
             process.env.PYTHON || "python",
-            ["scripts/research-excel.py", snapshot, workbook],
+            ["scripts/research-workbook.py", snapshot, workbook],
             { windowsHide: true, signal: stop.signal },
           );
           const bytes = await readFile(workbook);
@@ -334,6 +334,7 @@ try {
     await writeFile(ownerFile, owner, { flag: "wx" });
   }
   console.log(`执行器已启动 · ${site.origin} · ${dbPath}`);
+  console.log(`调查执行版本 · ${historicalResearchRun}`);
   while (!stop.signal.aborted) {
     try {
       const { task } = await claim(owner);

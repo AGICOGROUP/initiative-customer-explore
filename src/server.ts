@@ -17,6 +17,7 @@ import { csvCell } from "./domain";
 import { codexThread } from "./agent";
 import { RemoteRuns, remoteEvent, remoteResult } from "./remote-runs";
 import { customerGrade } from "./customer-grade";
+import { disclosedDossier } from "./disclosures";
 
 const port = Number(process.env.PORT || 3100);
 const host = process.env.AGICO_LAN_HOST?.trim() || "127.0.0.1";
@@ -141,6 +142,8 @@ const server = http.createServer(async (req, res) => {
         const { owner } = await body(req);
         if (typeof owner !== "string" || !/^[a-z0-9-]{1,100}$/i.test(owner))
           return send({ error: "执行器编号无效" }, 400);
+        if (req.headers["x-agico-test-latest-only"] === "1")
+          return send({ error: "旧版自动清理执行器不能领取历史保留任务" }, 409);
         return send({ task: await remote.claim(owner) });
       }
       const callback = url.pathname.match(
@@ -226,6 +229,7 @@ const server = http.createServer(async (req, res) => {
           ? "PostgreSQL"
           : "本地 PostgreSQL (PGlite)",
         remote: Boolean(remote),
+        latestTestOnly: false,
         runnerOnline: remote ? await remote.online() : undefined,
         engine: remote
           ? "本机 Codex 执行器"
@@ -280,14 +284,14 @@ const server = http.createServer(async (req, res) => {
         ],
       ];
       for (const c of cards) {
-        const d = c.dossier;
+        const d = disclosedDossier(c.dossier);
         lines.push([
           d.name,
           d.country,
           d.city,
           d.website,
           d.business,
-          d.score ?? "待评估",
+          String(d.score ?? "待评估"),
           customerGrade(d),
           d.size,
           d.activity,

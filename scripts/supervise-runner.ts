@@ -1,4 +1,5 @@
 import { execFile, fork, type ChildProcess } from "node:child_process";
+import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 import {
@@ -11,6 +12,14 @@ const runner = fileURLToPath(new URL("./web-runner.ts", import.meta.url));
 const args = process.argv.slice(2);
 const once = args.includes("--once");
 const stop = new AbortController();
+const supervisorPort = process.env.AGICO_RUNNER_SUPERVISOR_LOCK_PORT;
+const supervisorLock = supervisorPort ? createServer(socket => socket.destroy()) : undefined;
+if (supervisorLock) {
+  await new Promise<void>((resolve, reject) => {
+    supervisorLock.once("error", reject);
+    supervisorLock.listen({ host: "127.0.0.1", port: Number(supervisorPort), exclusive: true }, resolve);
+  });
+}
 let stopChild: (() => void) | undefined;
 function shutdown() {
   stop.abort();
@@ -91,3 +100,4 @@ while (!stop.signal.aborted) {
   console.warn(`[监控] ${recovery}，5 秒后重新启动`);
   await pause(5000, undefined, { signal: stop.signal }).catch(() => {});
 }
+supervisorLock?.close();

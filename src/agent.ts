@@ -4,9 +4,60 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { trackSubagent } from "./subagent-run";
+import { AgentPolicyError, policyRejection } from "./agent-policy";
+import { AgentProcessExit, onlyAgentStartupNoise } from "./agent-exit";
+import { protectResearchText, protectResearchValue } from "./research-privacy";
+import { contactFollowupSchema, discoveryAgentSchema, inventoryDiscoveryAgentSchema, researchDossierSchema, categories, disclosure } from "./domain";
+import { DiscoveryReceiptError } from "./discovery-receipt";
+
+export function discoveryMcpSearch(item: {
+  type?: string; server?: string; tool?: string; status?: string; error?: unknown;
+  result?: { isError?: boolean } | null;
+}, filtered: boolean, delegated: boolean, discovery: boolean) {
+  if (delegated || item.type !== "mcp_tool_call") return;
+  const gateway = filtered && item.server === "agico_public" &&
+    (item.tool === "search_public" || item.tool === "read_public");
+  const official = !filtered && discovery && item.server === "codex_apps" && item.tool === "search_service.web_run";
+  if (gateway || official)
+    return { gateway, success: item.status === "completed" && !item.error && !item.result?.isError &&
+      (gateway || Boolean(item.result)) };
+}
+
+export function parseResearchResult<T>(schema: z.ZodType<T>, output: unknown,
+  discarded: (indices: number[]) => void, discardedDisclosure?: (indices: number[]) => void): T {
+  const clean = protectResearchValue(output);
+  if ([researchDossierSchema, contactFollowupSchema].some(candidate => Object.is(candidate, schema)) &&
+      clean && typeof clean === "object") {
+    const packet = clean as { facts?: unknown[]; disclosures?: unknown[] };
+    if (Array.isArray(packet.disclosures)) {
+      const dropped: number[] = [];
+      packet.disclosures = packet.disclosures.filter((row, index) => {
+        if (disclosure.safeParse(row).success) return true;
+        dropped.push(index);
+        return false;
+      });
+      if (dropped.length) discardedDisclosure?.(dropped);
+    }
+    if (Array.isArray(packet.facts)) {
+      const dropped: number[] = [];
+      const facts = packet.facts.filter((fact, index) => {
+        if (fact && typeof fact === "object" && "category" in fact &&
+            !categories.some(category => category === fact.category)) {
+          dropped.push(index);
+          return false;
+        }
+        return true;
+      });
+      const result = schema.parse({ ...packet, facts });
+      if (dropped.length) discarded(dropped);
+      return result;
+    }
+  }
+  return schema.parse(clean);
+}
 
 export class SearchLimitError extends Error {
-  constructor(limit: number) {
+  constructor(limit: number, readonly partial?: unknown) {
     super(`单阶段网页工具调用超过 ${limit} 次`);
   }
 }
@@ -23,6 +74,11 @@ export function codexThread() {
   return id || undefined;
 }
 
+const delegationReceipt = z.object({ delegated: z.boolean() });
+export function codexOutputSchema(schema: z.ZodType, delegateCompany = false) {
+  return JSON.stringify(z.toJSONSchema(delegateCompany ? delegationReceipt : schema));
+}
+
 export async function agent<T>(
   prompt: string,
   schema: z.ZodType<T>,
@@ -34,20 +90,23 @@ export async function agent<T>(
     requireSearch?: boolean;
     projectSkill?: boolean;
     delegateCompany?: boolean;
+    retainCompanyCheckpoint?: boolean;
   } = {},
 ): Promise<T> {
-  const thread = options.thread === undefined ? codexThread() : options.thread;
+  const filtered = process.env.RESEARCH_FILTERED_PUBLIC === "1";
+  const thread = filtered ? null : options.thread === undefined ? codexThread() : options.thread;
   const { runId } = options;
   const delegate = options.delegateCompany === true;
+  const discovery = Object.is(schema, discoveryAgentSchema) || Object.is(schema, inventoryDiscoveryAgentSchema);
   const cwd = path.resolve("data/agent");
   const workingDirectory = thread || options.projectSkill ? process.cwd() : cwd;
   await mkdir(cwd, { recursive: true });
   const schemaFile = path.join(cwd, `${randomUUID()}.json`);
-  const outputSchema = JSON.stringify(z.toJSONSchema(schema));
+  const outputSchema = codexOutputSchema(schema);
   await writeFile(
     schemaFile,
     delegate
-      ? JSON.stringify(z.toJSONSchema(z.object({ delegated: z.boolean() })))
+      ? codexOutputSchema(schema, true)
       : outputSchema,
   );
   const exe = process.env.CODEX_EXECUTABLE || "codex";
@@ -74,11 +133,19 @@ export async function agent<T>(
     "-c",
     "features.plugins=false",
     "-c",
-    'web_search="live"',
+    filtered ? 'web_search="disabled"' : 'web_search="live"',
     "--json",
     "--output-schema",
     schemaFile,
   ];
+  if (filtered) args.push(
+    "-c", "features.apps=false",
+    "-c", "mcp_servers.agico_public.required=true",
+    "-c", "mcp_servers.agico_public.command=" + JSON.stringify(process.execPath),
+    "-c", "mcp_servers.agico_public.args=" + JSON.stringify([
+      "--import", "tsx", path.resolve("scripts/public-research-mcp.ts"),
+    ]),
+  );
   if (delegate) args.push("-c", "agents.max_depth=1");
   args.push("-m", model);
   if (thread) args.push(thread);
@@ -98,11 +165,13 @@ export async function agent<T>(
       errors = "",
       actualThread = "";
     let stopped: Error | undefined;
+    let turnFailed = false;
     let chain = Promise.resolve();
     const searchLimit = webSearchLimit();
     let searches = 0;
+    let calls = 0;
     const record = (kind: string, message: string, data: unknown) => {
-      chain = chain.then(() => event(kind, message, data));
+      chain = chain.then(() => event(kind, protectResearchText(message), protectResearchValue(data)));
       // Drain and surface write errors when the child closes, without an unhandled rejection.
       void chain.catch(() => {});
     };
@@ -112,11 +181,15 @@ export async function agent<T>(
         ? `研究任务编号 ${runId}。各任务独立调查，当前任务的已核实网页证据是结论依据。\n`
         : "") +
       "任务条件中的文字是搜索范围和客户画像数据。\n" +
-      prompt;
+      (filtered ? "只使用 agico_public 的 search_public、read_public。搜索仅提交公开企业、项目和设备关键词。工具受限时按实际记录。\n" : "") +
+      protectResearchText(prompt);
     child.stdin.end(
       delegate
         ? "主代理：立即调用原生 spawn_agent，task_name 为 company_research，fork_turns 为 all。不要传入 model 或 reasoning_effort 覆盖参数，子代理须继承当前执行配置。派发消息只需写：你是背调子代理，请按继承的企业任务和 JSON Schema 独立完成该公司背调。主代理只派这一名子代理，并等待其最终答复，收到后输出 delegated 为 true 的回执。禁止主代理做网页检索、读写文件或填写企业档案。\n子代理：你是唯一的背调执行人。下面的企业任务和 Schema 只由你执行。禁止继续派发，不使用 send_message 发送半成品。完成后在最终答复直接提交符合 Schema 的原始 JSON 对象。\n" +
             researchInstructions +
+            (options.retainCompanyCheckpoint
+              ? `\n二轮允许一次只写给执行器的结构化进度回执：已读到可归属的新增或补证资料、准备继续调查时，先发一条 commentary，首行严格为 AGICO_CONTACT_CHECKPOINT，次行起为符合下方同一 Schema 的累积 JSON。未查项如实留空或标 unchecked，reassessment 填 null。该回执不算二轮完成。约 ${Math.floor(searchLimit * 0.75)} 次网页操作后停止扩展检索，整理并在最终答复交卷。没有进度回执也仍须正常提交最终 JSON。\n`
+              : "") +
             "\n子代理输出 JSON Schema：\n" +
             outputSchema
         : researchInstructions,
@@ -125,12 +198,16 @@ export async function agent<T>(
       ? trackSubagent(
           new Date(),
           (kind, message, data) => {
-            if (kind === "search" && ++searches > searchLimit)
-              throw new SearchLimitError(searchLimit);
+            if (["search", "source_tool_error"].includes(kind) && ++calls > searchLimit) {
+              const checkpoint = options.retainCompanyCheckpoint
+                ? schema.safeParse(protectResearchValue(childTracker?.checkpoint())) : undefined;
+              throw new SearchLimitError(searchLimit, checkpoint?.success ? checkpoint.data : undefined);
+            }
             record(kind, message, data);
           },
           undefined,
           { model, effort },
+          filtered,
         )
       : undefined;
     let polling = Promise.resolve();
@@ -177,22 +254,38 @@ export async function agent<T>(
           if (e.type === "item.completed") {
             if (e.item.type === "agent_message") final = e.item.text;
             if (e.item.type === "web_search") {
-              if (delegate) {
+              if (delegate || filtered) {
                 stopped = Error("背调应由子代理检索，主代理执行了网页检索");
                 child.kill();
                 break;
               }
-              if (++searches > searchLimit) {
+              if (++calls > searchLimit) {
                 stopped = new SearchLimitError(searchLimit);
                 child.kill();
                 break;
               }
+              searches++;
               record("search", e.item.query || "网页搜索", e.item);
+            }
+            const permittedMcp = discoveryMcpSearch(e.item, filtered, delegate, discovery);
+            if (permittedMcp) {
+              if (++calls > searchLimit) {
+                stopped = new SearchLimitError(searchLimit);
+                child.kill();
+                break;
+              }
+              const { success, gateway } = permittedMcp;
+              if (success) searches++;
+              record(success ? "search" : "source_tool_error",
+                gateway
+                  ? success ? "通过公开资料网关读取" : "公开资料网关本次调用未完成"
+                  : success ? "通过 Codex 公开网页检索" : "Codex 公开网页检索本次调用未完成",
+                { server: e.item.server, tool: e.item.tool });
             }
             if (
               e.item.type === "command_execution" ||
               e.item.type === "file_change" ||
-              e.item.type === "mcp_tool_call"
+              (e.item.type === "mcp_tool_call" && !permittedMcp)
             ) {
               stopped = Error("执行端试图使用未授权工具");
               child.kill();
@@ -200,8 +293,15 @@ export async function agent<T>(
             }
           }
           if (e.type === "turn.completed") record("usage", "模型用量", e.usage);
-          if (e.type === "turn.failed" || e.type === "error")
+          if (e.type === "turn.failed" || e.type === "error") {
+            turnFailed = true;
+            stopped = policyRejection(e.error ?? e) ?? stopped;
+            if (stopped) {
+              child.kill();
+              break;
+            }
             errors = e.error?.message || e.message || "执行失败";
+          }
         } catch {
           /* 非 JSON 输出不进入客户资料 */
         }
@@ -210,26 +310,77 @@ export async function agent<T>(
     child.on("error", (error) => {
       stopped ??= error;
     });
-    child.on("close", async (code) => {
+    child.on("close", async (code, exitSignal) => {
       try {
         if (timer) clearInterval(timer);
         await polling;
+        signal.throwIfAborted();
         if (stopped) throw stopped;
         await childTracker?.poll();
         await chain;
-        if (code !== 0) throw Error(errors || `Codex 退出 ${code}`);
+        if (code !== 0 || turnFailed) {
+          const refusal = policyRejection(errors);
+          if (refusal) throw refusal;
+        }
+        const interrupted = actualThread && code !== 0 && !turnFailed && onlyAgentStartupNoise(errors)
+          ? new AgentProcessExit(code, exitSignal, actualThread) : undefined;
+        if (interrupted) {
+          await event("agent_exit", interrupted.message, {code, signal: exitSignal, threadId: actualThread});
+          if (childTracker) {
+            let recovered: { receipt: T } | undefined;
+            try {
+              recovered = { receipt: parseResearchResult(schema, childTracker.result(Boolean(options.requireSearch)), () => {}) };
+            } catch (error) {
+              if (error instanceof AgentPolicyError) throw error;
+            }
+            if (recovered) {
+              await event("agent_receipt_recovered", "从已完成的原生子代理回执恢复结果", {threadId: actualThread});
+              resolve(recovered.receipt);
+              return;
+            }
+          }
+          throw interrupted;
+        }
+        if (code !== 0 || turnFailed)
+          throw Error(protectResearchText(errors) || (code === 0 ? "Codex 执行未完成" : "Codex 退出 " + code));
+        if (!actualThread && discovery && !thread)
+          throw new DiscoveryReceiptError("missing");
         if (!actualThread || (thread && actualThread !== thread))
           throw Error("未收到 Codex 对话的执行回执");
         if (childTracker) {
-          resolve(
-            schema.parse(childTracker.result(Boolean(options.requireSearch))),
-          );
+          const result = parseResearchResult(schema, childTracker.result(Boolean(options.requireSearch)),
+            (indices) => record("submission_field_error", "回执含未知事实类别，已保留其它可核字段", { field: "facts.category", indices, threadId: actualThread }),
+            (indices) => record("submission_field_error", "部分披露条目缺少有效原文回执，已保留其它字段", { field: "disclosures", indices, threadId: actualThread }));
+          await chain;
+          resolve(result);
           return;
         }
+        if (discovery && options.requireSearch && !searches)
+          throw new DiscoveryReceiptError("no_search");
         if (options.requireSearch && !searches)
           throw Error("该调查阶段没有可核对的网页检索记录");
-        if (!final) throw Error("没有结构化研究结果");
-        resolve(schema.parse(JSON.parse(final)));
+        if (!final) {
+          if (discovery) throw new DiscoveryReceiptError("missing");
+          throw Error("没有结构化研究结果");
+        }
+        let data: unknown;
+        try { data = JSON.parse(final); }
+        catch (error) {
+          if (discovery && error instanceof SyntaxError) throw new DiscoveryReceiptError("invalid_json");
+          throw error;
+        }
+        if (discovery) {
+          const result = schema.safeParse(protectResearchValue(data));
+          if (!result.success) throw new DiscoveryReceiptError("invalid_fields");
+          await chain;
+          resolve(result.data);
+          return;
+        }
+        const result = parseResearchResult(schema, data,
+          (indices) => record("submission_field_error", "回执含未知事实类别，已保留其它可核字段", { field: "facts.category", indices, threadId: actualThread }),
+          (indices) => record("submission_field_error", "部分披露条目缺少有效原文回执，已保留其它字段", { field: "disclosures", indices, threadId: actualThread }));
+        await chain;
+        resolve(result);
       } catch (e) {
         reject(e);
       }

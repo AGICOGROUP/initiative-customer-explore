@@ -61,8 +61,8 @@ export class RemoteRuns {
     const current = await this.db.query<any>(
       `
       UPDATE remote_runs q SET lease_until=now()+interval '45 seconds'
-      FROM runs r WHERE r.id=q.run_id AND q.owner=$1 AND q.result IS NULL
-      AND r.status='running' RETURNING r.id,r.input,q.attempt,q.last_seq,r.cancel_requested
+      FROM runs r WHERE r.id=q.run_id AND q.owner=$1 AND q.result_digest IS NULL
+      AND r.status='running' RETURNING r.id,r.input,q.attempt,q.last_seq,r.cancel_requested,r.resume_count,r.parent_id
     `,
       [owner],
     );
@@ -71,22 +71,25 @@ export class RemoteRuns {
     const next = await this.db.query<any>(
       `
       WITH candidate AS (
-        SELECT r.id FROM runs r LEFT JOIN remote_runs q ON q.run_id=r.id
-        WHERE (r.status='queued' AND q.run_id IS NULL)
-          OR (r.status='running' AND q.result IS NULL AND q.lease_until<now())
+        SELECT r.id,r.status,r.resume_count,COALESCE(q.last_seq,0) AS previous_seq
+        FROM runs r LEFT JOIN remote_runs q ON q.run_id=r.id
+        WHERE (r.status='queued' AND (q.run_id IS NULL OR q.result_digest IS NULL AND r.resume_count>0))
+          OR (r.status='running' AND q.result_digest IS NULL AND q.lease_until<now())
         ORDER BY CASE WHEN r.status='running' THEN 0 ELSE 1 END,r.created_at LIMIT 1
         FOR UPDATE OF r SKIP LOCKED
       ), claimed AS (
-        INSERT INTO remote_runs(run_id,owner,attempt,lease_until)
-        SELECT id,$1,1,now()+interval '45 seconds' FROM candidate
+        INSERT INTO remote_runs(run_id,owner,attempt,lease_until,last_seq)
+        SELECT id,$1,1,now()+interval '45 seconds',
+          CASE WHEN resume_count>0 THEN previous_seq ELSE 0 END FROM candidate
         ON CONFLICT(run_id) DO UPDATE SET owner=EXCLUDED.owner,
-          attempt=remote_runs.attempt+1,lease_until=EXCLUDED.lease_until,last_seq=0
-        WHERE remote_runs.result IS NULL AND remote_runs.lease_until<now()
+          attempt=remote_runs.attempt+1,lease_until=EXCLUDED.lease_until,last_seq=EXCLUDED.last_seq
+        WHERE remote_runs.result_digest IS NULL AND (remote_runs.lease_until<now()
+          OR EXISTS(SELECT 1 FROM candidate WHERE status='queued' AND resume_count>0))
         RETURNING run_id,attempt,last_seq
       )
       UPDATE runs r SET status='running',stage='已领取',updated_at=now()
       FROM claimed c WHERE r.id=c.run_id
-      RETURNING r.id,r.input,c.attempt,c.last_seq,r.cancel_requested
+      RETURNING r.id,r.input,c.attempt,c.last_seq,r.cancel_requested,r.resume_count,r.parent_id
     `,
       [owner],
     );
@@ -106,7 +109,8 @@ export class RemoteRuns {
       `
       WITH accepted AS (
         UPDATE remote_runs SET last_seq=$4,lease_until=now()+interval '45 seconds'
-        WHERE run_id=$1 AND owner=$2 AND attempt=$3 AND last_seq=$4-1 AND result IS NULL
+        WHERE run_id=$1 AND owner=$2 AND attempt=$3 AND last_seq=$4-1 AND result_digest IS NULL
+          AND EXISTS(SELECT 1 FROM runs WHERE id=$1 AND status='running')
         RETURNING run_id
       ), recorded AS (
         INSERT INTO events(run_id,kind,message,payload) SELECT run_id,$5,$6,$7::jsonb FROM accepted
@@ -155,7 +159,8 @@ export class RemoteRuns {
       `
       WITH published AS (
         UPDATE remote_runs SET result=$4::jsonb,result_digest=$5
-        WHERE run_id=$1 AND owner=$2 AND attempt=$3 AND result IS NULL RETURNING run_id
+        WHERE run_id=$1 AND owner=$2 AND attempt=$3 AND result_digest IS NULL
+          AND EXISTS(SELECT 1 FROM runs WHERE id=$1 AND status='running') RETURNING run_id
       ), finished AS (
         INSERT INTO events(run_id,kind,message) SELECT run_id,'finish',$7 FROM published RETURNING run_id
       )

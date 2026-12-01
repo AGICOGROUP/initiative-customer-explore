@@ -18,6 +18,19 @@ const personEvidence = z.object({
   quote: text,
 });
 const websiteEvidence = z.object({ sourceUrl: text, quote: text });
+export const disclosure = z.object({
+  field: z.enum(["website", "brandWebsite", "address", "person", "role", "workPhone", "workEmail", "office", "business", "size"]),
+  value: text,
+  subject: text,
+  name: text,
+  purpose: text,
+  date: text,
+  sourceUrl: text,
+  quote: text,
+  originalRead: z.literal(true),
+  scope: z.literal("brand").optional(),
+});
+export type Disclosure = z.infer<typeof disclosure>;
 const sourceReview = z.object({
   url: text,
   outcome: z.enum(["read", "blocked", "unchecked"]),
@@ -48,6 +61,28 @@ const opportunityBasis = z
     kind: z.enum(["open_procurement", "approved_investment"]),
   })
   .nullable();
+const projectSignal = z.object({
+  project: text,
+  projectId: text.optional(),
+  location: text,
+  scope: z.enum(["whole_plant", "mixing", "silos", "dust_collection", "automation", "other"]),
+  equipment: text,
+  buyer: text,
+  stage: z.enum(["open", "investment", "permit", "installed", "awarded", "cancelled", "rental", "transfer", "closed"]),
+  eventDate: text,
+  sourceDate: text.optional(),
+  sourceDateQuote: text.optional(),
+  entityQuote: text.optional(),
+  evidenceStatus: z.enum(["establishment_consent", "operation_consent",
+    "installation_application", "installation_regularization"]).optional(),
+  verificationNote: text.optional(),
+  responseRoute: text.optional(),
+  deadline: text,
+  sourceUrl: text,
+  quote: text,
+  nextQuestion: text,
+});
+export type ProjectSignal = z.infer<typeof projectSignal>;
 export const categories = [
   "主体与地点",
   "业务与设备场景",
@@ -112,9 +147,33 @@ export const dossierSchema = z.object({
       attempts: z.array(text),
     }),
   ),
+  projectSignals: z.array(projectSignal).optional(),
 });
 const persistedDossierSchema = dossierSchema.extend({
+  disclosures: z.array(disclosure).optional(),
+  enterpriseRating: z.object({
+    grade: z.enum(["AA", "A", "B", "C", "C1"]),
+    reason: text,
+    sources: z.array(text),
+  }).optional(),
+  projectRating: z.object({
+    version: z.literal(1),
+    grade: z.enum(["AA", "A", "B", "C", "C1", "未评级"]),
+    value: z.number().int().min(0).max(100).nullable(),
+    confidence: z.number().int().min(0).max(100).nullable(),
+    valueReason: text,
+    confidenceReason: text,
+  }).optional(),
+  unverifiedProjectSignals: z.array(projectSignal).optional(),
+  purchaseAssessment: z.object({
+    category: z.enum(["open", "project", "observation", "excluded"]),
+    score: z.number().int().min(0).max(9).nullable(),
+    focus: projectSignal.nullable(),
+    explanation: text,
+  }).optional(),
   candidateName: text.optional(),
+  candidateNames: z.array(text).optional(),
+  otherWebsites: z.array(websiteEvidence.extend({ url: text })).optional(),
   sourceReviews: z
     .array(
       sourceReview.extend({
@@ -130,7 +189,7 @@ const persistedDossierSchema = dossierSchema.extend({
   unverifiedAddresses: dossierSchema.shape.addresses.optional(),
   fieldAudit: z.array(z.object({
     field: z.enum(contactFields),
-    status: z.enum(["已核实", "有线索待核实", "已查未找到", "核查未完成"]),
+    status: z.enum(["已核实", "来源已披露", "有线索待核实", "已查未找到", "核查未完成"]),
     first: fieldReview.optional(),
     second: fieldReview.optional(),
   })).optional(),
@@ -145,6 +204,9 @@ const persistedDossierSchema = dossierSchema.extend({
 });
 export type Dossier = z.infer<typeof persistedDossierSchema>;
 export const researchDossierSchema = dossierSchema.extend({
+  disclosures: z.array(disclosure).optional(),
+  sourceReads: z.array(sourceReview).optional(),
+  websiteReceipts: z.array(websiteEvidence.extend({ url: text })).optional(),
   opportunityBasis,
   people: z.array(personEvidence),
   websiteEvidence,
@@ -159,11 +221,13 @@ export const contactFollowupSchema = dossierSchema
     facts: true,
   })
   .extend({
+    disclosures: z.array(disclosure).optional(),
     people: z.array(personEvidence),
     website: text,
     websiteEvidence,
     reviews: z.array(sourceReview),
     fieldReviews: fieldReviews.partial().optional(),
+    projectSignals: z.array(projectSignal).optional(),
     reassessment: researchDossierSchema
       .pick({
         procurementRole: true,
@@ -200,11 +264,35 @@ export function prepareDossier(value: unknown) {
   if (d.gaps.some((g) => g.status === "未调查")) d.depth = "incomplete";
   return d;
 }
+const discoveryLead = z.object({
+  kind: z.enum(["open", "investment", "permit"]),
+  sourceUrl: text,
+  location: text,
+  action: text,
+  quote: text,
+});
+const discoveredCompany = z.object({ name: text, website: text, reason: text,
+  location: text.optional() });
 export const discoverySchema = z.object({
-  candidates: z.array(z.object({ name: text, website: text, reason: text })),
+  candidates: z.array(discoveredCompany.extend({ lead: discoveryLead.nullable().optional() })),
   queries: z.array(text),
   coverage: text,
   nextSteps: z.array(text),
+});
+export const discoveryAgentSchema = discoverySchema.extend({
+  candidates: z.array(discoveredCompany.extend({ location: text, lead: discoveryLead.nullable() })),
+});
+export const inventoryDiscoveryAgentSchema = discoveryAgentSchema.extend({
+  candidates: z.array(discoveredCompany.extend({
+    location: text, lead: z.null(),
+    producerSourceUrl: text, producerEvidence: text,
+    sizeStatus: z.enum(["within_scope", "unverified"]),
+  })),
+  reviewedSubjects: z.array(z.object({
+    name: text, aliases: z.array(text), sourceUrl: text, evidence: text,
+    finding: z.enum(["clearly_large", "not_producer", "unresolved"]),
+  })),
+  openedSources: z.array(text),
 });
 export function validateDossier(value: unknown) {
   const d = persistedDossierSchema.parse(value);

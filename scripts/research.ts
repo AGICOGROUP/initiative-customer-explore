@@ -52,7 +52,7 @@ try {
       renderResearchCards(task.id, input.country, run.summary, cards),
     ),
   ]);
-  execFileSync(process.env.PYTHON || "python", ["scripts/research-excel.py", output], { stdio: "inherit" });
+  execFileSync(process.env.PYTHON || "python", ["scripts/research-workbook.py", output], { stdio: "inherit" });
   console.log(`${run.status} · ${run.summary}\n${output.replace(/\.json$/, ".xlsx")}\n${report}\n${output}`);
   if (run.status === "failed" || run.status === "cancelled")
     process.exitCode = 1;

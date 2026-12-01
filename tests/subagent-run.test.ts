@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { parseSubagentResult, trackSubagent } from "../src/subagent-run";
+import { companyCheckpointPrefix, parseSubagentResult, trackSubagent } from "../src/subagent-run";
 
 test("child JSON accepts trailing commas without changing quoted evidence", () => {
   assert.deepEqual(parseSubagentResult('{"quote":"Source, }","x":[1,],}'), {
@@ -61,6 +61,8 @@ test("company output is accepted only from its native child after a recorded sea
           },
         },
       },
+      { type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage",
+        phase: "commentary", content: [{ type: "text", text: companyCheckpointPrefix + JSON.stringify({ partial: id }) }] } } },
       {
         type: "event_msg",
         payload: {
@@ -84,6 +86,7 @@ test("company output is accepted only from its native child after a recorded sea
     await tracker.poll();
     assert.deepEqual(events, ["subagent", "subagent_config", "search"]);
     assert.deepEqual(tracker.result(true), { company: "assigned-company" });
+    assert.deepEqual(tracker.checkpoint(), { partial: "assigned-company" });
     await childLog("extra-company", "our-parent");
     await assert.rejects(tracker.poll(), /多个子代理/);
   } finally {

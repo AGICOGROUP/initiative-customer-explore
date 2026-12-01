@@ -4,9 +4,11 @@ import { load } from "cheerio";
 import { createHash, randomUUID } from "node:crypto";
 import type { Store } from "./store";
 import type { Dossier } from "./domain";
+import { completeAuthorityDocument, isSameProjectEvidence, verifyProjectSignals } from "./procurement";
 import { readPdfText } from "./pdf-source";
+import { protectResearchText, protectResearchValue } from "./research-privacy";
 import {
-  hasAlternateWebsiteEvidence,
+  hasWebsiteEvidence,
   reconcileWebsite,
   websiteLegalLinks,
 } from "./website-evidence";
@@ -26,6 +28,7 @@ const cleanSourceText = (text: string) =>
   text.replaceAll("\0", "").toWellFormed();
 
 export type PublicPage = {
+  organizations?: { name: string; url: string }[];
   url: string;
   title: string;
   text: string;
@@ -140,6 +143,20 @@ async function downloadPublic(url: URL, deadline: AbortSignal) {
   throw Error("重定向过多");
 }
 
+export async function readPublicSearch(query: string, signal: AbortSignal) {
+  const url = new URL("https://www.bing.com/search");
+  url.search = new URLSearchParams({ q: query, format: "rss" }).toString();
+  const got = await downloadPublic(url, AbortSignal.any([signal, AbortSignal.timeout(18000)]));
+  if (!["www.bing.com", "cn.bing.com"].includes(got.url.hostname) || got.url.pathname !== "/search")
+    throw Error("公开搜索入口不可用");
+  const $ = load(got.data, { xmlMode: true });
+  return $("rss channel item").slice(0, 8).map((_, node) => ({
+    title: $(node).children("title").text(),
+    url: $(node).children("link").text(),
+    excerpt: $(node).children("description").text(),
+  })).get();
+}
+
 type PublicDownload = Awaited<ReturnType<typeof downloadPublic>> & {
   readVia?: PublicPage["readVia"];
 };
@@ -240,16 +257,26 @@ async function readDownloadedPage(
     return {
       url: url.href,
       title: decodeURIComponent(url.pathname.split("/").at(-1) || "PDF"),
-      text: await readPdfText(data, url, deadline),
+      text: protectResearchText(await readPdfText(data, url, deadline)),
       links: [],
     };
   }
   if (!/text\/html|text\/plain|application\/xhtml\+xml/i.test(type))
     throw Error("当前读取器不支持此格式");
-  const html = data.toString("utf8");
+  const headerCharset = /\bcharset\s*=\s*["']?([a-z0-9_-]+)/i.exec(type)?.[1];
+  const metaCharset = /<meta\b[^>]*\bcharset\s*=\s*["']?([a-z0-9_-]+)/i
+    .exec(data.subarray(0, 4096).toString("latin1"))?.[1];
+  let html = data.toString("utf8");
+  const encoding = headerCharset || metaCharset;
+  if (encoding && !/^utf-?8$/i.test(encoding)) {
+    try { html = new TextDecoder(encoding).decode(data); } catch { /* Preserve the normal UTF-8 fallback. */ }
+  }
   if (/text\/plain/i.test(type))
-    return { url: url.href, title: "", text: html, links: [] };
-  return parsePublicHtml(url.href, html, namedChannels);
+    return { url: url.href, title: "", text: protectResearchText(html), links: [] };
+  const page = parsePublicHtml(url.href, html, namedChannels);
+  if (!page.text.trim() && !page.organizations?.length)
+    throw Error("网页响应没有可核对的正文");
+  return protectResearchValue(page);
 }
 
 export async function readPublic(
@@ -263,17 +290,58 @@ export async function readPublic(
   return { ...page, readVia: download.readVia };
 }
 
+export async function readSmallPublicHtml(raw: string, signal: AbortSignal) {
+  const requested = new URL(raw);
+  const page = await downloadPublic(requested, signal);
+  if (page.url.origin !== requested.origin || !/(?:text\/html|application\/xhtml\+xml)/i.test(page.type) ||
+      page.data.length > 512 * 1024) throw Error("名录未返回预期的公开 HTML");
+  return page.data.toString("utf8");
+}
+
+const transientReadError =
+  /\bHTTP (?:408|425|429|500|502|503|504)\b|\b(?:ETIMEDOUT|ECONNRESET|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED)\b|TimeoutError|socket hang up/i;
+const permanentReadError =
+  /\bHTTP (?:401|403|404|410|451)\b|unable to verify the first certificate|certificate has expired/i;
+class CachedSourceError extends Error {
+  constructor(cause: unknown) {
+    super(String(cause), { cause });
+    this.name = "CachedSourceError";
+  }
+}
+
 export function createPublicReader(
   runSignal: AbortSignal,
   download: (
     url: URL,
     signal: AbortSignal,
   ) => Promise<PublicDownload> = downloadWithFallback,
+  cooldownMs = 10_000,
 ): typeof readPublic {
   const inFlight = new Map<string, Promise<PublicDownload>>();
   const cached = new Map<string, PublicDownload>();
+  const failures = new Map<string, { error: unknown; count: number; retryAt: number }>();
+  const hostRequests = new Map<string, Set<Promise<PublicDownload>>>();
+  const parsed = new Map<string, Promise<PublicPage>>();
   const maxBytes = 48 * 1024 * 1024;
   let bytes = 0;
+  const readHost = async (url: URL) => {
+    const host = url.hostname.replace(/^www\./, "");
+    let active = hostRequests.get(host);
+    if (!active) hostRequests.set(host, active = new Set());
+    while (active.size >= 2) {
+      await Promise.race([...active].map(task => task.catch(() => undefined)));
+      runSignal.throwIfAborted();
+    }
+    runSignal.throwIfAborted();
+    const task = Promise.resolve().then(() =>
+      download(url, AbortSignal.any([runSignal, AbortSignal.timeout(20000)])));
+    active.add(task);
+    try {
+      return await task;
+    } finally {
+      active.delete(task);
+    }
+  };
   return async (raw, signal, namedChannels = true) => {
     const deadline = AbortSignal.any([
       runSignal,
@@ -285,6 +353,8 @@ export function createPublicReader(
     const fragment = url.hash;
     url.hash = "";
     const key = url.href;
+    const failed = failures.get(key);
+    if (failed && Date.now() < failed.retryAt) throw new CachedSourceError(failed.error);
     let response = cached.get(key);
     if (response) {
       cached.delete(key);
@@ -292,11 +362,9 @@ export function createPublicReader(
     } else {
       let pending = inFlight.get(key);
       if (!pending) {
-        pending = download(
-          url,
-          AbortSignal.any([runSignal, AbortSignal.timeout(20000)]),
-        )
+        pending = readHost(url)
           .then((file) => {
+            failures.delete(key);
             while (bytes + file.data.length > maxBytes || cached.size >= 256) {
               const oldest = cached.keys().next().value;
               if (oldest === undefined) return file;
@@ -307,19 +375,48 @@ export function createPublicReader(
             bytes += file.data.length;
             return file;
           })
+          .catch((error) => {
+            if (!runSignal.aborted) {
+              const message = String(error);
+              const permanent = permanentReadError.test(message);
+              const count = failed && !failed.retryAt ? failed.count + 1 : 1;
+              if (permanent || transientReadError.test(message)) {
+                failures.delete(key);
+                failures.set(key, { error, count, retryAt: permanent ? Infinity : count >= 2 ? Date.now() + cooldownMs : 0 });
+                if (failures.size > 256) failures.delete(failures.keys().next().value!);
+              }
+            }
+            throw error;
+          })
           .finally(() => inFlight.delete(key));
         inFlight.set(key, pending);
       }
       response = await pending;
     }
     const destination = new URL(response.url);
-    if (!destination.hash) destination.hash = fragment;
-    const page = await readDownloadedPage(
-      { ...response, url: destination },
-      deadline,
-      namedChannels,
-    );
-    return { ...page, readVia: response.readVia };
+    if (!destination.hash && /^#page=\d+$/i.test(fragment)) destination.hash = fragment;
+    const parsedKey = JSON.stringify([destination.href, namedChannels]);
+    let page = parsed.get(parsedKey);
+    if (!page) {
+      const file = response;
+      page = readDownloadedPage(
+        { ...file, url: destination },
+        AbortSignal.any([runSignal, AbortSignal.timeout(20000)]),
+        namedChannels,
+      ).then((content) => ({ ...content, readVia: file.readVia }))
+        .catch((error) => {
+          if (parsed.get(parsedKey) === page) parsed.delete(parsedKey);
+          throw error;
+        });
+      parsed.set(parsedKey, page);
+      if (parsed.size > 120) parsed.delete(parsed.keys().next().value!);
+    } else {
+      parsed.delete(parsedKey);
+      parsed.set(parsedKey, page);
+    }
+    const result = await page;
+    deadline.throwIfAborted();
+    return result;
   };
 }
 export function parsePublicHtml(
@@ -328,6 +425,22 @@ export function parsePublicHtml(
   namedChannels = true,
 ): PublicPage {
   const $ = load(html);
+  const organizations: NonNullable<PublicPage["organizations"]> = [];
+  for (const item of $('script[type="application/ld+json"]').slice(0, 20)) {
+    try {
+      const raw = $(item).text();
+      if (raw.length > 100_000) continue;
+      const data = JSON.parse(raw);
+      const items = Array.isArray(data) ? data : Array.isArray(data?.["@graph"]) ? data["@graph"] : [data];
+      for (const item of items) {
+        const type = Array.isArray(item?.["@type"]) ? item["@type"] : [item?.["@type"]];
+        const name = item?.legalName || item?.name;
+        if (type.some((value: string) => ["Organization","Corporation","LocalBusiness"].includes(value)) &&
+            typeof name === "string" && typeof item?.url === "string" && /^https?:\/\//i.test(item.url))
+          organizations.push({ name, url: item.url });
+      }
+    } catch { /* Ignore invalid website metadata. */ }
+  }
   $("script,style,template,[hidden]").remove();
   // Keep HTML indentation from splitting names and phones in the same DOM row.
   if (namedChannels)
@@ -350,6 +463,7 @@ export function parsePublicHtml(
     text,
     title: $("title").text(),
     footerText: $("footer").text().replace(/\s+/g, " ").trim(),
+    organizations,
     links: anchors.map((_, element) => $(element).attr("href") || "").get(),
   };
   if (!namedChannels) return page;
@@ -425,7 +539,9 @@ function sameCardChannel(a: string, b: string, country: string) {
   const canonical = (value: string) =>
     /mexico|墨西哥/i.test(fold(country))
       ? digits(value).replace(/^521?(?=\d{10}$)/, "")
-      : digits(value);
+      : /brasil|brazil|巴西/i.test(country)
+        ? digits(value).replace(/^55(?=\d{10,11}$)/, "")
+        : digits(value);
   return canonical(a) === canonical(b);
 }
 const genericPerson =
@@ -441,6 +557,38 @@ const fold = (value: string) =>
     .replace(/\s+/g, " ")
     .trim();
 const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Compare a complete Brazilian street address on a confirmed company site.
+// A site contact address does not on its own establish a registered office or plant.
+function brazilContactAddress(value: string, page: PublicPage) {
+  const normalized = (text: string) => fold(text)
+    .replace(/\b(?:cep|n[º°o]\.?)(?=\s*\d)/gu, "")
+    .replace(/\b(?:r\.|r\b|rua\b)\s*/gu, "rua ")
+    .replace(/\b(?:av\.|av\b|avenida\b)\s*/gu, "avenida ")
+    .replace(/\b(\d{5})\s*[-–—]?\s*(\d{3})\b/gu, "$1$2")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const input = normalized(value);
+  const zipFirst = /^(rua|avenida) (.+?) (\d{1,5}) (\d{8}) ([a-z ]+) ([a-z]{2})$/u.exec(input);
+  const zipLast = /^(rua|avenida) (.+?) (\d{1,5}) ([a-z ]+) ([a-z]{2}) (\d{8})$/u.exec(input);
+  const parts = zipFirst ?? zipLast;
+  if (!parts || !/[a-z]{3}/u.test(parts[2])) return false;
+  const [, kind, street, door, a, b, c] = parts;
+  const [zip, city, state] = zipFirst ? [a, b, c] : [c, a, b];
+  if (!/^(?:ac|al|ap|am|ba|ce|df|es|go|ma|mt|ms|mg|pa|pb|pr|pe|pi|rj|rn|rs|ro|rr|sc|sp|se|to)$/u.test(state)) return false;
+  const text = normalized(page.text);
+  const prefix = `${kind} ${street} ${door}`;
+  return containsPhrase(text, `${prefix} ${zip} ${city} ${state}`) ||
+    containsPhrase(text, `${prefix} ${city} ${state} ${zip}`);
+}
+
+function officialContactAddress(d: Dossier, address: Dossier["addresses"][number], pages: ReadonlyMap<string, PublicPage>) {
+  if (!/^(?:brasil|brazil|巴西)$/iu.test(d.country.trim()) || !d.website ||
+      host(address.sourceUrl) !== host(d.website) || d.gaps.some(g =>
+        g.category === "主体与地点" && g.status === "信息冲突")) return;
+  return [pages.get(address.sourceUrl), pages.get(d.website)].find(page => page &&
+    host(page.url) === host(d.website) && brazilContactAddress(address.address, page));
+}
+
 function containsPhrase(text: string, phrase: string) {
   const start = /^[\p{Script=Latin}\d]/u.test(phrase)
     ? "(?<![\\p{L}\\p{N}])"
@@ -638,12 +786,39 @@ function confirmsContact(
   );
 }
 
+function brazilBusinessContact(page: PublicPage, d: Dossier, contact: Dossier["contacts"][number]) {
+  if (!/^https:\/\/(?:www\.)?pdfma\.com\.br\/[\w-]+\/?$/iu.test(page.url) ||
+      !/^(?:巴西|brasil|brazil)$/iu.test(d.country) || contact.kind !== "person") return undefined;
+  const body = fold(page.text);
+  if (!body.includes("preenchidas pela propria empresa")) return false;
+  const legal = /razao social (.{4,120}?) nome fantasia /u.exec(body)?.[1];
+  if (!legal || ![d.name, ...d.aliases].some(name => entityName(name) === entityName(legal))) return false;
+  const contactSection = body.split("atendimento comercial ").slice(1);
+  const records = contactSection.map((entry) => {
+    const block = entry.split(/localizacao corporativo|informacoes adicionais/u)[0];
+    const name = block.split(/e-mail comercial|telefone comercial|celular comercial/u)[0].trim();
+    const cell = /celular comercial\s*(?:whatsapp\s*)?(\(?\d{2}\)?\s*\d{4,5}-?\d{4})/u.exec(block)?.[1];
+    const shared = /telefone comercial\s*(\(?\d{2}\)?\s*\d{4,5}-?\d{4})/u.exec(block)?.[1];
+    return { name, cell, shared };
+  });
+  const name = fold(contact.name);
+  const matches = (channel?: string) => Boolean(channel && sameCardChannel(channel, contact.channel, d.country));
+  if (records.some((record) => matches(record.shared))) return false;
+  if (records.some((record) => record.name === name && matches(record.cell)) &&
+      !records.some((record) => record.name !== name && matches(record.cell))) return true;
+  const editorial = body.split("contatos comerciais:").at(-1)?.split("estamos a disposicao")[0] ?? "";
+  if (!body.includes("contatos comerciais:") || editorial.length > 1200) return false;
+  const cards = [...editorial.matchAll(/([\p{L} ]{5,60}?)\s*[-–]\s*[^()[\]]{3,80}(?:\[email protected\])?\s*[^()\d]{0,8}(\(\d{2}\)\s*\d{4,5}-?\d{4})/gu)];
+  return cards.filter(([, , cell]) => matches(cell)).length === 1 &&
+    cards.some(([, listed, cell]) => listed.trim() === name && matches(cell));
+}
+
 export function applyEvidence(
   d: Dossier,
   pages: ReadonlyMap<string, PublicPage>,
   assessmentQuotes: string[],
 ) {
-  if (d.websiteEvidence) reconcileWebsite(d, pages);
+  const verifiedSite = d.websiteEvidence && reconcileWebsite(d, pages);
   const gap = (
     category: Dossier["gaps"][number]["category"],
     detail: string,
@@ -679,19 +854,24 @@ export function applyEvidence(
       contact.role,
       contact.sourceUrl,
     );
+    const commercial = page && brazilBusinessContact(page, d, contact);
     if (
       page &&
-      !contactNeedsVerification(contact) &&
+      (commercial || !contactNeedsVerification(contact)) &&
       !(contact.kind === "person" && historic) &&
-      (contact.kind === "person" && cards.length
+      (commercial ?? (contact.kind === "person" && cards.length
         ? !!card && !genericMailbox.test(contact.channel)
         : confirmsContact(
             page,
             contact.channel,
             d.country,
             contact.kind === "person" ? contact : undefined,
-          ))
+          )))
     ) {
+      if (commercial) {
+        if (/现任待核|任职待核|职位待核/u.test(contact.status)) contact.role = "";
+        contact.status = "企业公开资料证实具名商务电话，未试通";
+      }
       if (card && contact.kind === "person") contact.role = card.role;
       if (
         contact.kind === "person" &&
@@ -830,6 +1010,12 @@ export function applyEvidence(
   d.addresses = d.addresses.filter((address) => {
     const page = pages.get(address.sourceUrl);
     const value = norm(address.address);
+    const contact = verifiedSite && officialContactAddress(d, address, pages);
+    if (contact) {
+      address.type = "官网公开联系地址";
+      address.sourceUrl = contact.url;
+      return true;
+    }
     if (page && value && norm(page.text).includes(value)) return true;
     gap(
       "主体与地点",
@@ -838,6 +1024,19 @@ export function applyEvidence(
     );
     return false;
   });
+  const siteEvidence = d.websiteEvidence?.sourceUrl;
+  const sitePage = siteEvidence && pages.get(siteEvidence);
+  if (sitePage && d.website && host(sitePage.url) === host(d.website)) {
+    const corporateMailboxes = new Set(sitePage.links.map((link) =>
+      /^mailto:\s*([^\s?@]+@[^\s?@]+)(?:\?.*)?$/i.exec(link.trim())?.[1].toLowerCase(),
+    ).filter((value): value is string => Boolean(value && genericMailbox.test(value) &&
+      value.split("@")[1] === host(d.website))));
+    for (const channel of [...corporateMailboxes].slice(0, 2)) {
+      if (d.contacts.some((entry) => entry.channel.toLowerCase() === channel)) continue;
+      d.contacts.push({ kind: "general", name: d.name, role: "官网企业公共邮箱", channel,
+        sourceUrl: siteEvidence!, status: "官网公开联系链接原文" });
+    }
+  }
   const companyChannels = d.contacts.filter((contact) => contact.kind !== "person");
   d.contacts = d.contacts.filter((contact) => {
     if (contact.kind !== "person" ||
@@ -846,8 +1045,28 @@ export function applyEvidence(
     gap("联系渠道", "与企业公开渠道相同，个人直联未证实", contact.sourceUrl);
     return false;
   });
+  const currentProjects = verifyProjectSignals(d, pages);
+  // A verified plant address from an actual permit or issuer filing is
+  // useful when the submitted address array omitted the operating site.
+  for (const project of d.projectSignals ?? []) {
+    if (!project.verificationNote || !/厂址|地块|(?:\b(?:plot|survey|village)\b)|(?:\bplant\b.*\bcommission)/iu.test(project.location)) continue;
+    if (!d.addresses.some((address) => fold(address.address) === fold(project.location)))
+      d.addresses.push({ type: "项目厂址", address: project.location, sourceUrl: project.sourceUrl });
+  }
+  const projectProof = activeDevelopmentProject(d);
+  if (projectProof) {
+    const { sourceUrl, quote, eventDate, location, equipment } = projectProof;
+    for (const [category, claim] of [
+      ["主体与地点", `采购或投资披露确认主体及项目地：${d.name} · ${location}`],
+      ["业务与设备场景", `项目明确涉及的设备：${equipment}`],
+    ] as const) {
+      if (!hasEvidence(d, category))
+        d.facts.push({ category, claim, kind: "fact", sourceUrl, quote, eventDate });
+    }
+    if (hasEvidence(d, "主体与地点") && hasEvidence(d, "业务与设备场景")) d.match = "matched";
+  }
   reconcileVerifiedSummary(d);
-  reconcileScore(d, assessmentQuotes, pages);
+  reconcileScore(d, assessmentQuotes, pages, currentProjects, projectProof);
   d.grade =
     d.score === null
       ? "待评估"
@@ -888,7 +1107,7 @@ const scoringCategory = (category: Fact["category"]) =>
 // Use source language for the evidence left after a loss. A translated claim
 // alone cannot turn a directory entry, a sale offer or a closed tender into demand.
 const industrialAsset =
-  /\b(?:plants?|factor(?:y|ies)|production lines?|equipment|machinery|batching|usinas?|fabricas?|centra(?:l|is)|linhas? de producao|equipamentos?|plantas?|planta de produccion|usines?|centrales?|equipements?)\b|厂站|工厂|生产线|设备|搅拌站/;
+  /\b(?:plants?|factor(?:y|ies)|production lines?|equipment|machinery|batching|usinas?|fabricas?|centra(?:l|is)|linhas? de producao|equipamentos?|plantas?|planta de produccion|usines?|centrales?|equipements?|beton santrali|uretim hatti)\b|厂站|工厂|生产线|设备|搅拌站/;
 const production =
   /\b(?:operat(?:e[sd]?|ing)|owns?|manufactur(?:es?|ing)|produc(?:e[sd]?|ing)|operamos|opera(?:m|n)?|possui|possuimos|cont(?:a|amos) com|fabricamos|produz(?:imos)?|nossas? (?:usinas?|centra(?:l|is))|exploite|exploitons|produisons|produce(?:n|mos)?)\b|投产|运营|生产|制造/;
 const disqualifying =
@@ -1048,10 +1267,34 @@ function operatingEvidence(fact: Fact, d: Dossier) {
     )
   );
 }
+
+function activeDevelopmentProject(d: Dossier) {
+  const assessment = d.purchaseAssessment;
+  const item = assessment?.focus;
+  if (!item || d.match === "excluded" || d.gaps.some((g) => g.category !== "联系渠道" && blockingConflict(d, g)))
+    return;
+  const source = host(item.sourceUrl);
+  const official = corporateSource(d.website, item.sourceUrl) ||
+    source === "kap.org.tr" || /\.(?:gov|gob)(?:\.[a-z]{2})?$/.test(source);
+  if (!official || !industrialAsset.test(fold(item.equipment)) ||
+      ![d.name, ...d.aliases].some((name) => fold(name) === fold(item.buyer) && name.trim()))
+    return;
+  if (assessment.category === "open" && assessment.score === 9) return item;
+  const age = Date.now() - Date.parse(item.eventDate);
+  if (item.stage !== "investment" || assessment.category !== "project" ||
+      !Number.isFinite(age) || age < 0 || age > 366 * 86400000) return;
+  const text = fold(item.quote);
+  const approved = /approved (?:the |an? )?(?:equipment purchase|purchase|equipment budget)|equipment budget (?:was )?approved|(?:satin alma|ekipman butcesi).{0,25}onaylan|satin alma karari|aprov\w* (?:a |o )?(?:compra|orcamento de (?:equipamentos?|compra))|已批准.{0,15}(?:采购|设备预算)/u;
+  const permitOnly = /(?:environmental|planning) (?:permit|approval)|ced (?:olumlu|gerekli)|环评|许可/u;
+  if (approved.test(text) && !permitOnly.test(text)) return item;
+}
+
 function reconcileScore(
   d: Dossier,
   quotes: string[],
   pages: ReadonlyMap<string, PublicPage>,
+  currentProjects: NonNullable<Dossier["projectSignals"]>,
+  projectProof?: NonNullable<Dossier["purchaseAssessment"]>["focus"],
 ) {
   const keys = new Set(quotes.map(norm));
   const verified = d.facts.filter(
@@ -1067,10 +1310,29 @@ function reconcileScore(
   const structured = structuredProject(d, verified, pages);
   if (structured) projects.add(structured);
   else if (d.opportunityBasis) d.opportunityBasis = null;
+  const stopped = currentProjects.filter((item) =>
+    ["installed", "awarded", "cancelled", "rental", "transfer", "closed"].includes(item.stage) ||
+    (item.stage === "open" && d.purchaseAssessment?.category !== "open" && !!item.deadline &&
+      item.deadline < new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date())),
+  );
+  for (const project of projects) {
+    if (!stopped.some((item) => isSameProjectEvidence(project.quote, item))) continue;
+    projects.delete(project);
+    if (structured === project) d.opportunityBasis = null;
+  }
   const conflict = d.gaps.some(
     (gap) => gap.category !== "联系渠道" && blockingConflict(d, gap),
   );
   const original = d.score;
+  if (projectProof && !conflict && d.match === "matched") {
+    const cap = projectProof.stage === "open" ? 9 : 7;
+    const floor = cap === 9 ? 8 : cap;
+    d.score = Math.min(Math.max(original ?? floor, floor), cap);
+    d.reasons = [d.purchaseAssessment!.explanation];
+    d.assessmentEvidence = [{ category: "项目与采购角色",
+      sourceUrl: projectProof.sourceUrl, quote: projectProof.quote }];
+    return;
+  }
   let retained = business;
   if (
     original === null ||
@@ -1254,6 +1516,8 @@ export async function verifyEvidence(
       .filter((contact) => contact.kind === "person")
       .map((contact) => contact.sourceUrl),
   );
+  const projectUrls = (d.projectSignals ?? []).flatMap((signal) =>
+    signal.stage === "permit" ? [completeAuthorityDocument(signal.sourceUrl), signal.sourceUrl] : [signal.sourceUrl]);
   const urls = [
     ...new Set(
       [
@@ -1262,6 +1526,8 @@ export async function verifyEvidence(
         ...contactUrls,
         ...(websiteUrl ? [websiteUrl] : []),
         ...d.addresses.map((address) => address.sourceUrl),
+        ...(d.disclosures ?? []).map((item) => item.sourceUrl),
+        ...projectUrls,
         ...(review?.urls ?? []),
       ].filter(Boolean),
     ),
@@ -1270,6 +1536,7 @@ export async function verifyEvidence(
     ...(websiteUrl ? [websiteUrl] : []),
     ...peopleUrls,
     ...namedContactUrls,
+    ...projectUrls,
     ...facts
       .filter((f) => scoreQuotes.has(norm(f.quote)))
       .map((f) => f.sourceUrl),
@@ -1283,9 +1550,7 @@ export async function verifyEvidence(
       return await read();
     } catch (error) {
       signal.throwIfAborted();
-      const transient =
-        /\bHTTP (?:408|425|429|500|502|503|504)\b|\b(?:ETIMEDOUT|ECONNRESET|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED)\b|TimeoutError|socket hang up/i;
-      if (!priority.has(url) || !transient.test(String(error))) throw error;
+      if (!priority.has(url) || error instanceof CachedSourceError || !transientReadError.test(String(error))) throw error;
       await sleep(300, undefined, { signal });
       signal.throwIfAborted();
       return read();
@@ -1304,11 +1569,12 @@ export async function verifyEvidence(
       signal.throwIfAborted();
       await store.event(id, "source_error", `读取失败：${url}`, {
         error: String(error),
+        cached: error instanceof CachedSourceError,
       });
       return;
     }
     signal.throwIfAborted();
-    const page = {
+    const page = protectResearchValue({
       ...result,
       title: cleanSourceText(result.title),
       text: cleanSourceText(result.text),
@@ -1317,7 +1583,7 @@ export async function verifyEvidence(
           ? undefined
           : cleanSourceText(result.contactText),
       contactRecords: result.contactRecords?.map(cleanSourceText),
-    };
+    });
     pages.set(url, page);
     if (page.readVia)
       await store.event(id, "source_read", `备用路径读取原始正文：${url}`, {
@@ -1356,7 +1622,7 @@ export async function verifyEvidence(
   if (
     d.website &&
     d.websiteEvidence &&
-    !hasAlternateWebsiteEvidence(d, pages)
+    !hasWebsiteEvidence(d, pages)
   ) {
     // Use known pages first, then at most two legal links from those sources.
     // The original evidence attempt and failures remain in the source log.
@@ -1367,11 +1633,17 @@ export async function verifyEvidence(
     ) {
       await verifyPage(d.website);
     }
-    await Promise.all(
+    if (!hasWebsiteEvidence(d, pages)) await Promise.all(
       websiteLegalLinks(d.website, pages)
         .filter((url) => !urls.includes(url) && !pages.has(url))
         .map(verifyPage),
     );
   }
+  if (d.website && hasWebsiteEvidence(d, pages) && !urls.includes(d.website) && !pages.has(d.website) &&
+      /^(?:brasil|brazil|巴西)$/iu.test(d.country.trim()) &&
+      d.addresses.some(address => host(address.sourceUrl) === host(d.website) &&
+        /^(?:r(?:\.|ua)?|av(?:\.|enida)?)\s+/iu.test(address.address.trim()) &&
+        /\b\d{5}[- ]?\d{3}\b/u.test(address.address) && !officialContactAddress(d, address, pages)))
+    await verifyPage(d.website);
   return applyEvidence(d, pages, assessmentQuotes);
 }
