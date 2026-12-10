@@ -11,6 +11,7 @@ test("child JSON accepts trailing commas without changing quoted evidence", () =
     x: [1],
   });
   assert.throws(() => parseSubagentResult('{"quote": undefined}'), SyntaxError);
+  assert.deepEqual(parseSubagentResult('{"quote":"Line one\nLine two\tcell"}'), { quote: "Line one\nLine two\tcell" });
 });
 
 test("company output is accepted only from its native child after a recorded search", async () => {

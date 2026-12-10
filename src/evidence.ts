@@ -1,3 +1,4 @@
+import { sourceRecordSupports } from "./disclosures";
 import { lookup } from "node:dns/promises";
 import { isIP, type TcpNetConnectOpts } from "node:net";
 import { load } from "cheerio";
@@ -5,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Store } from "./store";
 import type { Dossier } from "./domain";
 import { completeAuthorityDocument, isSameProjectEvidence, verifyProjectSignals } from "./procurement";
-import { readPdfText } from "./pdf-source";
+import { readPdfDirectoryPage, readPdfText } from "./pdf-source";
 import { protectResearchText, protectResearchValue } from "./research-privacy";
 import {
   hasWebsiteEvidence,
@@ -36,6 +37,7 @@ export type PublicPage = {
   footerText?: string;
   contactText?: string;
   contactRecords?: string[];
+  staffBlocks?: { name: string; role: string; quote: string; scope: string; channels: string[] }[];
   personCards?: {
     name: string;
     role: string;
@@ -48,6 +50,7 @@ async function pinnedGet(
   url: URL,
   addresses: { address: string; family: number }[],
   signal: AbortSignal,
+  pdfLimit = 12_000_000,
 ): Promise<{ status: number; location?: string; type: string; data: Buffer }> {
   return new Promise((resolve, reject) => {
     const options = {
@@ -74,7 +77,7 @@ async function pinnedGet(
         const type = String(response.headers["content-type"] || "");
         const limit =
           /application\/pdf/i.test(type) || /\.pdf$/i.test(url.pathname)
-            ? 12_000_000
+            ? pdfLimit
             : 2_000_000;
         let size = 0;
         const parts: Buffer[] = [];
@@ -118,7 +121,7 @@ export function publicAddress(ip: string) {
     !(a[0] === 100 && a[1] >= 64 && a[1] <= 127)
   );
 }
-async function downloadPublic(url: URL, deadline: AbortSignal) {
+async function downloadPublic(url: URL, deadline: AbortSignal, pdfLimit?: number) {
   for (let i = 0; i < 4; i++) {
     deadline.throwIfAborted();
     if (
@@ -131,7 +134,7 @@ async function downloadPublic(url: URL, deadline: AbortSignal) {
     deadline.throwIfAborted();
     if (!hosts.length || hosts.some((h) => !publicAddress(h.address)))
       throw Error("禁止访问私有地址");
-    const response = await pinnedGet(url, hosts, deadline);
+    const response = await pinnedGet(url, hosts, deadline, pdfLimit);
     if (response.status >= 300 && response.status < 400) {
       url = new URL(response.location || "", url);
       continue;
@@ -290,12 +293,56 @@ export async function readPublic(
   return { ...page, readVia: download.readVia };
 }
 
+export async function readPublicGovernancePdf(raw: string, signal: AbortSignal): Promise<PublicPage> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(28_000)]);
+  const document = await downloadPublic(new URL(raw), deadline, 20_000_000);
+  if (document.data.subarray(0,5).toString() !== "%PDF-") throw Error("来源未返回 PDF 原件");
+  return readDownloadedPage(document, deadline, false);
+}
+
 export async function readSmallPublicHtml(raw: string, signal: AbortSignal) {
   const requested = new URL(raw);
   const page = await downloadPublic(requested, signal);
   if (page.url.origin !== requested.origin || !/(?:text\/html|application\/xhtml\+xml)/i.test(page.type) ||
       page.data.length > 512 * 1024) throw Error("名录未返回预期的公开 HTML");
   return page.data.toString("utf8");
+}
+
+export function createPublicDirectoryReader() {
+  const pdfFiles = new Map<string, Awaited<ReturnType<typeof downloadPublic>>>();
+  return async (raw: string, signal: AbortSignal) => {
+    const destination = new URL(raw);
+    if (/\.(?:example|test|invalid|localhost)$/iu.test(destination.hostname))
+      throw Error("保留域名没有公开原文");
+    const fragment = /^#page=(\d+)$/u.exec(destination.hash);
+    destination.hash = "";
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+    // The listing path uses the existing public-only direct download. A blocked
+    // response does not go through the configured alternate reader.
+    const document = pdfFiles.get(destination.href) ?? await downloadPublic(destination, deadline);
+    if (/application\/pdf/i.test(document.type) || document.data.subarray(0, 5).toString() === "%PDF-") {
+      if (!pdfFiles.has(destination.href)) {
+        if (pdfFiles.size >= 4) pdfFiles.delete(pdfFiles.keys().next().value!);
+        pdfFiles.set(destination.href, document);
+      }
+      const page = Number(fragment?.[1] ?? 1);
+      const result = await readPdfDirectoryPage(document.data, page, deadline);
+      const url = new URL(document.url.href);
+      url.hash = `page=${page}`;
+      const next = new URL(url.href);
+      next.hash = `page=${page + 1}`;
+      return { kind: "table" as const, url: url.href, rows: result.rows,
+        next: page < result.totalPages ? [next.href] : [], totalPages: result.totalPages };
+    }
+    if (!/(?:text\/html|application\/xhtml\+xml)/i.test(document.type))
+      throw Error("无可解析的公开名录表");
+    const charset = /\bcharset\s*=\s*["']?([a-z0-9_-]+)/i.exec(document.type)?.[1];
+    let html = document.data.toString("utf8");
+    if (charset) {
+      try { html = new TextDecoder(charset).decode(document.data); } catch { /* UTF-8 fallback. */ }
+    }
+    return { kind: "html" as const, url: document.url.href, html };
+  };
 }
 
 const transientReadError =
@@ -467,6 +514,33 @@ export function parsePublicHtml(
     links: anchors.map((_, element) => $(element).attr("href") || "").get(),
   };
   if (!namedChannels) return page;
+  const staffRole = /\b(?:director|directeur|directrice|manager|head|responsable|leiter|gerente|diretor|president|président|ceo|coo|cfo)\b/iu;
+  const nameShape = /^\p{L}[\p{L}\p{M}'’.-]+(?:\s+\p{L}[\p{L}\p{M}'’.-]+){1,4}$/u;
+  const flat = (value: string) => value.replace(/\s+/gu, " ").trim();
+  page.staffBlocks = $("h2,h3,h4,strong,[itemprop='name']").map((_, element) => {
+    const label = $(element);
+    const name = flat(label.text());
+    if (!nameShape.test(name)) return null;
+    const block = label.parent();
+    if (block.find("h2,h3,h4,strong,[itemprop='name']").length !== 1) return null;
+    const original = flat(block.text());
+    const tail = original.slice(name.length).trim();
+    const role = flat((tail.match(/^\(([^()]{3,125})\)/u)?.[1] ??
+      label.next().filter("p,span,div,[itemprop='jobTitle']").text()).trim());
+    if (!role || role.length > 125 || !staffRole.test(role)) return null;
+    const adjacent = block.is("address") ? block.next("address") : block.slice(0,0);
+    const bundle = adjacent.find("h2,h3,h4,strong,[itemprop='name']").length ? [block] : [block, adjacent];
+    const channels = bundle.flatMap(part => part.find('a[href^="mailto:"],a[href^="tel:"]').map((_, anchor) => {
+      const href = ($(anchor).attr("href") ?? "").replace(/^(mailto|tel):/iu,"").split("?")[0];
+      const visible = flat($(anchor).text());
+      return href.includes("@") ? href : href.replace(/\D/gu,"") === visible.replace(/\D/gu,"") ? visible : "";
+    }).get()).filter(Boolean);
+    const quote = bundle.map(part => flat(part.text())).filter(Boolean).join(" ");
+    const container = block.parents().not("html,body").slice(0,4).last();
+    const scope = flat(block.is("address") ? container.prev().text() + " " + container.text() :
+      block.parent("section,article,li,tr").text() || block.text()).slice(0,1600);
+    return {name, role, quote, scope, channels:[...new Set(channels)]};
+  }).get().slice(0,80);
   page.personCards = $(' [role="dialog"][aria-label]')
     .map((_, element) => {
       const card = $(element);
@@ -831,7 +905,10 @@ export function applyEvidence(
     if (fact.kind === "inference") return true;
     const page = pages.get(fact.sourceUrl);
     const quote = norm(fact.quote);
-    if (page && quote && norm(page.text).includes(quote)) return true;
+    const issuer = fact.entityQuote;
+    if (page && quote && (issuer ? [d.name, ...d.aliases].some(subject => sourceRecordSupports(
+      page, fact.sourceUrl, subject, fact.quote, issuer, fact.contextQuote ?? "", fact.recordKey))
+      : norm(page.text).includes(quote))) return true;
     gap(fact.category, `摘录未通过正文核对：${fact.claim}`, fact.sourceUrl);
     return false;
   });

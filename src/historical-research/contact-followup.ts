@@ -1,57 +1,11 @@
 import type { Candidate } from "./company-queue";
 import type { ContactFollowup, Dossier, ResearchSubmission } from "../domain";
-import { contactFields, prepareDossier, validateDossier } from "../domain";
+import { prepareDossier, validateDossier } from "../domain";
 import { applyEvidence, type PublicPage } from "./evidence";
-import { contactNeedsVerification, dossierPeople } from "./dossier-presentation";
+import { contactNeedsVerification } from "./dossier-presentation";
+import { rememberIndependentReading } from "../profile-receipts";
 
-export function auditContactFields(
-  dossier: Dossier,
-  first?: ResearchSubmission["fieldReviews"],
-  second?: ContactFollowup["fieldReviews"],
-): NonNullable<Dossier["fieldAudit"]> {
-  const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
-  const phone = /^\+?[\d ().–-]{7,24}$/u;
-  const people = dossierPeople(dossier);
-  const pendingPeople = dossier.unverifiedPeople ?? [];
-  const pendingChannels = [
-    ...(dossier.unverifiedContacts ?? []),
-    ...dossier.contacts.filter(contactNeedsVerification),
-  ];
-  const individual = people.flatMap((p) => p.channels);
-  const hasChannel = (items: Dossier["contacts"], personal: boolean, format: RegExp) =>
-    items.some((c) => (c.kind === "person") === personal && format.test(c.channel.trim()));
-  const verified = [
-    !!dossier.website,
-    hasChannel(dossier.contacts.filter((c) => !contactNeedsVerification(c)), false, email),
-    !!dossier.addresses.length,
-    !!people.length,
-    people.some((p) => !!p.role),
-    hasChannel(individual, true, email),
-    hasChannel(individual, true, phone),
-  ];
-  const leads = [
-    !!dossier.unverifiedWebsite,
-    hasChannel(pendingChannels, false, email),
-    !!dossier.unverifiedAddresses?.length,
-    !!pendingPeople.length,
-    pendingPeople.some((p) => !!p.role),
-    hasChannel(pendingChannels, true, email),
-    hasChannel(pendingChannels, true, phone),
-  ];
-  const unreported = { outcome: "未完成" as const, detail: "该轮未回传此字段的核查明细", attempts: [] };
-  return contactFields.map((field, i) => {
-    const stages = [first && (first[field] ?? unreported), second && (second[field] ?? unreported)];
-    const outcomes = stages.map((stage) => stage?.outcome);
-    const status = verified[i]
-      ? "已核实"
-      : leads[i] || outcomes.includes("找到线索")
-        ? "有线索待核实"
-        : (outcomes[1] ?? outcomes[0]) === "已查未找到"
-          ? "已查未找到"
-          : "核查未完成";
-    return { field, status, first: stages[0], second: stages[1] };
-  });
-}
+export { auditContactFields } from "../contact-followup";
 
 export function reviewUrl(raw: string) {
   try {
@@ -80,6 +34,7 @@ export function companySources(
     submission.website,
     ...submission.facts.map((f) => f.sourceUrl),
     ...submission.addresses.map((a) => a.sourceUrl),
+    ...(submission.disclosures ?? []).map(item => item.sourceUrl),
     ...(submission.projectSignals ?? []).map((signal) => signal.sourceUrl),
     candidate.website,
     candidate.lead?.sourceUrl ?? "",
@@ -125,10 +80,13 @@ export function mergeContactFollowup(
     !!reviewUrl(extra.website) &&
     (!first.website ||
       (!!reviewUrl(extra.websiteEvidence.sourceUrl) && !!extra.websiteEvidence.quote.trim()));
-  return {
+  const combined: ResearchSubmission = {
     ...first,
+    sourceReads: [...(first.sourceReads ?? []), ...extra.reviews],
+    websiteReceipts: [...(first.websiteReceipts ?? []), { url: first.website, ...first.websiteEvidence },
+      { url: extra.website, ...extra.websiteEvidence }].filter(item => item.url && item.sourceUrl && item.quote),
     disclosures: join(first.disclosures ?? [], extra.disclosures ?? [],
-      (item) => [item.field, item.name, item.value, item.sourceUrl, item.quote]),
+      (item) => [item.field, item.name, item.value, item.sourceUrl, item.quote, item.date, item.purpose]),
     website: verified.website || (useWebsite ? extra.website : first.website),
     websiteEvidence: (verified.website && verified.websiteEvidence) ||
       (useWebsite ? extra.websiteEvidence : first.websiteEvidence),
@@ -148,7 +106,7 @@ export function mergeContactFollowup(
       extra.facts.filter(
         (f) => f.kind === "fact" && reviewUrl(f.sourceUrl) && f.quote.trim(),
       ),
-      (f) => [f.category, f.sourceUrl, f.quote, f.claim],
+      (f) => [f.category, f.sourceUrl, f.quote, f.claim, f.eventDate],
     ),
     addresses: join(
       first.addresses,
@@ -160,6 +118,8 @@ export function mergeContactFollowup(
           (item) => [item.projectId || item.project, item.location, item.scope, item.stage, item.sourceUrl, item.quote])
       : undefined,
   };
+  rememberIndependentReading(combined, first, extra);
+  return combined;
 }
 
 export function reassessFollowup(

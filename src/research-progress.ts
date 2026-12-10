@@ -1,7 +1,7 @@
 import type { Dossier } from "./domain";
-import { dossierPeople } from "./dossier-presentation";
-import { disclosedDossier } from "./disclosures";
-import { uniqueEligibleDossiers } from "./company-identity";
+import { contactNeedsVerification, displayedKeyContacts } from "./dossier-presentation";
+import { disclosedDossier, sameName, sameChannel } from "./disclosures";
+import { countConfirmedTargetDossiers, countTargetDossiers, uniqueEligibleDossiers } from "./company-identity";
 
 type Event = {
   kind: string;
@@ -26,12 +26,25 @@ export function researchProgress(
   const excluded = new Set<string>();
   let discovered: number | null = null;
   let discoveryFailures = 0;
+  let pro = false;
+  let contactScope = false;
+  let targetRequiresTwoRounds: boolean | undefined;
+  let confirmed = 0;
   const investigationFailures = new Set<string>();
   for (const event of events) {
     const payload = object(event.payload);
     const name = typeof payload.company === "string" ? payload.company : "";
     const company = typeof payload.candidateKey === "string" ? payload.candidateKey : name;
-    if (event.kind === "discovery") {
+    if (event.kind === "workflow_selected" && payload.workflow === "customer-explore-pro") {
+      pro = true;
+    } else if (event.kind === "target_progress" && typeof payload.requireTwoRounds === "boolean" &&
+        typeof payload.confirmed === "number") {
+      targetRequiresTwoRounds = payload.requireTwoRounds;
+      confirmed = payload.confirmed;
+    } else if (event.kind === "contact_scope") {
+      contactScope = true;
+      if (typeof payload.count === "number") discovered = payload.count;
+    } else if (event.kind === "discovery") {
       if (typeof payload.count === "number") discovered = payload.count;
       if (typeof payload.failedBatches === "number")
         discoveryFailures = payload.failedBatches;
@@ -69,17 +82,22 @@ export function researchProgress(
     }
   }
   const dossiers = cards.map(({ dossier }) => dossier);
-  const eligible = uniqueEligibleDossiers(dossiers).length;
+  const eligible = targetRequiresTwoRounds === undefined ? countTargetDossiers(dossiers)
+    : dossiers.length ? countConfirmedTargetDossiers(dossiers, targetRequiresTwoRounds) : confirmed;
   const excludedInDossiers = dossiers.filter(d => d.match === "excluded").length;
   const display = dossiers.map(disclosedDossier);
-  const hasDirect = (d: Dossier) => dossierPeople(d).some(p => p.channels.some(c =>
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$|^\+?[\d ().–-]{7,}$/u.test(c.channel.trim())));
+  const hasDirect = (d: Dossier) => displayedKeyContacts(d).some(person => person.channels.length > 0);
+  const independentlyVerified = (d: Dossier) => displayedKeyContacts(d).some(person =>
+    person.channels.some(channel => d.contacts.some(raw => raw.kind === "person" && !contactNeedsVerification(raw) &&
+      raw.sourceUrl === channel.sourceUrl && sameName(raw.name, person.name) && sameChannel(raw.channel, channel.channel))));
   return {
     discovered,
     saved: dossiers.length || saved.size,
     eligible,
     excludedInDossiers,
-    duplicatesInDossiers: dossiers.length - excludedInDossiers - eligible,
+    duplicatesInDossiers: dossiers.length - excludedInDossiers - uniqueEligibleDossiers(dossiers).length,
+    workflow: pro ? "customer-explore-pro" as const : undefined,
+    companyList: !pro && !contactScope && !first.size && dossiers.some(d => d.discoveryResult),
     matched: dossiers.filter(d => d.match === "matched").length,
     firstSubmitted: first.size || null,
     secondCompleted: first.size ? second.size : null,
@@ -99,7 +117,7 @@ export function researchProgress(
       websiteMissing: display.filter(d => !d.website).length,
       websiteIndependentlyVerified: dossiers.filter(d => !!d.website).length,
       noDirectContact: display.filter(d => !hasDirect(d)).length,
-      noVerifiedDirectContact: dossiers.filter(d => !hasDirect(d)).length,
+      noVerifiedDirectContact: dossiers.filter(d => !independentlyVerified(d)).length,
     },
   };
 }

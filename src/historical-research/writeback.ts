@@ -1,8 +1,10 @@
 import { candidatePriority, candidateReceiptKey, type Candidate } from "../company-queue";
-import { admitDisclosures, receiptDisclosures, sameChannel, sameName, type DisclosureCheck } from "../disclosures";
+import { admitDisclosures, disclosureSourceKey, matchingPublicPage, receiptDisclosures, retainRegisteredActivity, retainSourceFacts,
+  sameChannel, sameName, type DisclosureCheck } from "../disclosures";
 import { reviewUrl } from "./contact-followup";
 import type { Dossier, ResearchSubmission } from "../domain";
 import type { PublicPage } from "./evidence";
+import { receiptProof } from "../profile-receipts";
 
 export function retainResearchLeads(
   d: Dossier,
@@ -12,7 +14,17 @@ export function retainResearchLeads(
   rejected?: (check: DisclosureCheck) => void,
 ) {
   d.candidateName = candidateReceiptKey(candidate);
-  admitDisclosures(d, original ? [...(original.disclosures ?? []), ...receiptDisclosures(d, original, pages, rejected)] : [], pages, rejected);
+  const reads = new Set((original?.sourceReads ?? []).filter(item => item.outcome === "read" &&
+    !/search snippet|摘要|snippet|trecho do resultado/iu.test(item.detail)).map(item => disclosureSourceKey(item.url)));
+  const proposals = original?.disclosures?.filter(item => {
+    if (!item.entityQuote || matchingPublicPage(pages, item.sourceUrl) || reads.has(disclosureSourceKey(item.sourceUrl))) return true;
+    rejected?.({ field: item.field, url: item.sourceUrl, reason: "原文未读或仅有检索摘要，无法采用分离锚点" });
+    return false;
+  }) ?? [];
+  admitDisclosures(d, original ? [...proposals, ...receiptDisclosures(d, original, pages, rejected)] : [],
+    pages, rejected, "", original && receiptProof(original));
+  if (original) retainSourceFacts(d, original, pages, rejected);
+  retainRegisteredActivity(d, pages);
   const disclosed = d.disclosures ?? [];
   if (original) {
     d.unverifiedContacts = original.contacts.filter(

@@ -3,9 +3,10 @@ import { recentOperatingFact } from "./dossier-presentation";
 
 type Rating = NonNullable<Dossier["enterpriseRating"]>;
 const normalize = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
-const related = /concret|\b(?:rmc|batching|precast|hormigon|beton|cimento|cement|readymix|prefabricad[oa]s?|prefabricat\w*)\b|混凝土|搅拌站|预制构件|水泥|骨料/u;
+const related = /concret|\b(?:rmc|batching|precast|hormigon|beton|cimentos?|cement(?:s|os?)?|readymix|prefabricad[oa]s?|prefabricat\w*)\b|\bcp\s+(?:i{1,3}|iv|v)(?:[-\s]\w{1,4}){0,2}\s+(?:25|32|40)\b|混凝土|搅拌站|预制构件|水泥|骨料/u;
 const unavailable = /\b(?:ceased|closed all|inactive|in liquidation|encerrado|desativad\w*|inativ[oa]|em liquidacao)\b|已停业|已注销/u;
-const operating = /\b(?:opera\w*|produ[cz]\w*|fornec\w*|manufac\w*|suppl\w*|process\w*|atuamos|atua|atendemos|entreg\w*|possui|maintain\w*)\b|在营|运营|生产|供货|设有/u;
+const operating = /\b(?:opera\w*|produ[cz]\w*|fabricacao|fabricamos|fabrica de|fornec\w*|manufac\w*|suppl\w*|process\w*|atuamos|atua|atendemos|entreg\w*|possui|maintain\w*)\b|在营|运营|生产|供货|设有/u;
+const ownProducts = /\b(?:nossos? cimentos?|nosso concreto|our cements?|our (?:ready.mix|concrete)|fabricamos|produzimos|we manufacture|we produce)\b|本公司生产|我们生产/u;
 const small = /\b(?:single (?:plant|facility|site)|uma unica (?:unidade|central|fabrica)|(?:unica|apenas uma) (?:unidade|central|fabrica)|pequeno porte|small business|microempresa)\b|单厂经营|仅有一[座个家处]|小微企业/u;
 
 export function enterpriseRating(d: Dossier): Rating {
@@ -23,10 +24,17 @@ export function enterpriseRating(d: Dossier): Rating {
     description: (("claim" in f ? f.claim : f.value)).trim().slice(0, 140) }));
   const scope = samples("体量与设施", "size");
   const business = [...samples("业务与设备场景", "business"),
-    ...scope.filter(f => operating.test(f.quote))].filter(f => related.test(f.quote));
+    ...scope.filter(f => operating.test(f.quote)),
+    ...disclosed.filter(f => (f.field === "website" || f.field === "brandWebsite") && ownProducts.test(normalize(f.quote)))
+      .map(f => ({ source: f.sourceUrl, quote: normalize(f.quote) })),
+    ...(d.discoveryResult?.evidence ?? []).filter(f => f.basis === "original" && f.supports !== "identity" &&
+      normalize(f.quote).includes(normalize(d.name)) && operating.test(normalize(f.quote)))
+      .map(f => ({ source: f.sourceUrl, quote: normalize(f.quote) })),
+  ].filter(f => related.test(f.quote));
   const recent = recentOperatingFact(d);
+  const registered = /\b(?:cnae (?:principal|primario)|primary (?:business |economic )?activity|actividad economica principal)\b/u;
   const active = (recent && related.test(normalize(recent.quote)) ? recent.sourceUrl : "") ||
-    business.find(f => operating.test(f.quote) && !unavailable.test(f.quote))?.source;
+    business.find(f => operating.test(f.quote) && !registered.test(f.quote) && !unavailable.test(f.quote))?.source;
   const relevant = business[0]?.source ?? (recent && related.test(normalize(recent.quote)) ? recent.sourceUrl : "");
   if (!relevant) return reason("C1", "缺少能证明企业经营相关业务的公开原文");
   const measurements = scope.map(s => {
@@ -62,7 +70,7 @@ export function enterpriseRating(d: Dossier): Rating {
   if (!strongest) return reason("C1", "已找到相关业务，暂缺可用的企业规模证据", [relevant]);
   const grade = (active || !["AA", "A"].includes(strongest.grade) ? strongest.grade : "B") as Rating["grade"];
   return reason(grade, [
-    "相关业务有公开出处",
+    business.every(f => registered.test(f.quote)) && !recent ? "公开登记列有相关主营业务" : "相关业务有公开出处",
     strongest.signals || strongest.description,
     strongest.date ? `规模资料日期 ${strongest.date}` : "",
     strongest.brand ? "规模以披露品牌为范围，具体法人关系待确认" : "",

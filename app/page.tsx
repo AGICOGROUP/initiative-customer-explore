@@ -1,16 +1,22 @@
 "use client";
 import { useEffect, useState, useRef } from "react";
 import { customerGrade } from "../src/customer-grade";
-import { disclosedDossier, disclosureLabel } from "../src/disclosures";
+import { disclosedDossier, disclosureLabel, profileDisclosureLabels } from "../src/disclosures";
 import {
   contactNeedsVerification,
   contactPriority,
-  dossierPeople,
+  displayedKeyContacts,
+  displayedOtherWorkContacts,
+  keyContactStatusLabel,
   pendingContactLabel,
   profileTags,
-  recentOperatingFact,
+  displayedOperatingFact,
+  qualifiedContactFindings,
 } from "../src/dossier-presentation";
 import type { Dossier } from "../src/domain";
+import { contactFillFailure, workbenchEvent, workbenchNote, workbenchRunOutcome, workbenchStage } from "../src/workbench-presentation";
+import { contactFillGapLabel, contactFillStatus, deepResearchActive, type FollowUpState } from "../src/customer-deep-presentation";
+import { customerHasDirectContact, customerSummaries } from "../src/customer-summary";
 import { researchProgress } from "../src/research-progress";
 type Row = {
   id: string;
@@ -18,7 +24,15 @@ type Row = {
   relation: string;
   created_at: string;
   run_id: string;
-  profile?: { product: string; type: string };
+  profile?: { product: string; type: string; workflow?: string };
+  followUp?: FollowUpState;
+};
+type ContactFill = {
+  enabled: boolean;
+  eligible: number;
+  metrics: { companies: number; sites: number; named: number; direct: number };
+  batch: null | { id: string; total: number; queued: number; running: number; completed: number;
+    updated: number; unchanged: number; failed: number; filled: number; incomplete: number; partial: number };
 };
 const statuses: Record<string, string> = {
   queued: "等待领取",
@@ -28,10 +42,6 @@ const statuses: Record<string, string> = {
   failed: "执行失败",
   cancelled: "已取消",
 };
-const displayExecutionText = (value: string) =>
-  value
-    .replace(/codex\s*调查中/gi, "系统挖掘中")
-    .replace(/codex[ \t]*(?=[\u3400-\u9fff])|codex/gi, "执行器");
 async function api(url: string, body?: unknown, signal?: AbortSignal) {
   const r = await fetch("/api/" + url, {
     signal,
@@ -43,9 +53,8 @@ async function api(url: string, body?: unknown, signal?: AbortSignal) {
         }
       : {}),
   });
-  const d = await r.json();
-  if (!r.ok) throw Object.assign(Error(d.error), { status: r.status });
-  return d;
+  if (!r.ok) throw Object.assign(Error("请求未完成"), { status: r.status });
+  return r.json();
 }
 const stamp = (date: string) => new Date(date).toLocaleString("zh-CN");
 const completionStamp = new Intl.DateTimeFormat("zh-CN", {
@@ -72,6 +81,14 @@ const newRequestKey = () =>
     value.toString(16).padStart(2, "0"),
   ).join("");
 
+function newFollowUpKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 function Link({ url, label }: { url: string; label?: string }) {
   return /^https?:\/\//i.test(url) ? (
     <a href={url} target="_blank" rel="noreferrer">
@@ -87,7 +104,7 @@ export default function Home() {
     [cards, setCards] = useState<Row[]>([]),
     [selected, setSelected] = useState(""),
     [result, setResult] = useState<any>(null),
-    [detail, setDetail] = useState<Row | null>(null),
+    [openedDetail, setDetail] = useState<Row | null>(null),
     [stats, setStats] = useState<any>({}),
     [error, setError] = useState(""),
     [health, setHealth] = useState<any>(null),
@@ -96,6 +113,21 @@ export default function Home() {
     [query, setQuery] = useState(""),
     [grade, setGrade] = useState(""),
     [busy, setBusy] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetNotice, setResetNotice] = useState("");
+  const [deepRevision, setDeepRevision] = useState(0);
+  const [deepPending, setDeepPending] = useState<Record<string, boolean>>({});
+  const [deepStates, setDeepStates] = useState<Record<string, FollowUpState>>({});
+  const [deepErrors, setDeepErrors] = useState<Record<string, string>>({});
+  const deepInFlight = useRef(new Map<string, string>());
+  const batchInFlight = useRef(new Set<string>());
+  const batchObservations = useRef(new Map<string, string>());
+  const batchKeys = useRef(new Map<string, string>());
+  const [contactFillByRun, setContactFillByRun] = useState<Record<string, ContactFill>>({});
+  const [batchPendingByRun, setBatchPendingByRun] = useState<Record<string, boolean>>({});
+  const [batchErrors, setBatchErrors] = useState<Record<string, string>>({});
+  const deepKeys = useRef(new Map<string, string>());
+  const refreshGeneration = useRef(0);
   const lastSubmission = useRef<{ key: string; input: string } | null>(null);
   const currentTab = useRef(tab);
   const selectedResume = runs.find(run => run.id === selected)?.resume_count ?? 0;
@@ -104,7 +136,9 @@ export default function Home() {
     type: "",
     product: "混凝土搅拌站成套设备",
     notes: "",
-    mode: "discover",
+    mode: "discover_contacts",
+    contactList: "",
+    sourceRun: "",
     target: "100",
     minutes: 120,
   });
@@ -114,11 +148,16 @@ export default function Home() {
     else url.searchParams.delete("run");
     window.history.replaceState(null, "", url);
     currentTab.current = "tasks";
+    if (id !== selected) {
+      setQuery("");
+      setGrade("");
+    }
     setSelected(id);
     setTab("tasks");
     setDetail(null);
   }
   async function refresh() {
+    const generation = refreshGeneration.current;
     try {
       const h = await api("health");
       setHealth(h);
@@ -129,16 +168,18 @@ export default function Home() {
         view === "overview" || view === "library" ? api("customers") : null,
         view === "overview" ? api("stats") : null,
       ]);
+      if (generation !== refreshGeneration.current) return;
       setRuns(r);
       if (c) setCards(c);
       if (s) setStats(s);
     } catch (e) {
+      if (generation !== refreshGeneration.current) return;
       if (e instanceof Error && "status" in e && e.status === 401) {
         setHealth(null);
         setRequiresLogin(true);
         return;
       }
-      setError(String(e));
+      setError("暂时无法读取工作台，请刷新后重试。");
     }
   }
   useEffect(() => {
@@ -154,7 +195,6 @@ export default function Home() {
     if (tab === "library") void refresh();
   }, [tab]);
   useEffect(() => {
-    setResult(null);
     if (!selected) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -180,9 +220,18 @@ export default function Home() {
         }
         if (loadSnapshot) {
           snapshot = data;
+          const persisted = Object.fromEntries((data.cards as Row[])
+            .filter(card => card.followUp?.job !== undefined)
+            .map(card => [selected + ":" + card.id, card.followUp!]));
+          if (Object.keys(persisted).length) setDeepStates(previous => ({...previous, ...persisted}));
           setResult(snapshot);
           loadSnapshot = false;
-          if (!["queued", "running"].includes(data.run.status)) return;
+          setDetail(previous => previous?.run_id === selected
+            ? data.cards.find((card: Row) => card.id === previous.id) ?? previous
+            : previous);
+          if (!["queued", "running"].includes(data.run.status)) {
+            return;
+          }
         } else if (data.final) {
           loadSnapshot = true;
           delay = 0;
@@ -220,7 +269,7 @@ export default function Home() {
           loadSnapshot = true;
           delay = 0;
         } else {
-          lastError = String(e);
+          lastError = "暂时无法读取任务，请稍后重试。";
           setError(lastError);
         }
       }
@@ -231,8 +280,77 @@ export default function Home() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [selected, selectedResume]);
+  }, [selected, selectedResume, deepRevision]);
+  useEffect(() => {
+    if (!selected) return;
+    const reload = () => setDeepRevision(value => value + 1);
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, [selected]);
+  async function digCustomer(id: string) {
+    const request = selected + ":" + id;
+    if (!selected || deepInFlight.current.has(request) || batchInFlight.current.has(selected)) return false;
+    const key = deepKeys.current.get(request) ?? newFollowUpKey();
+    deepKeys.current.set(request, key);
+    deepInFlight.current.set(request, key);
+    setDeepPending(previous => ({...previous, [request]: true}));
+    setDeepErrors(previous => ({...previous, [request]: ""}));
+    try {
+      const data: FollowUpState = await api(`customers/${id}/follow-up`, {runId: selected, requestId: key, purpose: "contacts"});
+      setDeepStates(previous => ({...previous, [request]: data}));
+      deepKeys.current.delete(request);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "status" in error && typeof error.status === "number" && error.status < 500)
+        deepKeys.current.delete(request);
+      setDeepErrors(previous => ({...previous, [request]: contactFillFailure}));
+      return false;
+    } finally {
+      deepInFlight.current.delete(request);
+      setDeepPending(previous => ({...previous, [request]: false}));
+      setDeepRevision(value => value + 1);
+    }
+  }
   const selectedResult = result?.run.id === selected ? result : null;
+  const followUpCards: Row[] = selectedResult?.cards ?? [];
+  const activeCompanyIds = followUpCards.filter(card => {
+    const state = deepStates[selected + ":" + card.id] ?? card.followUp;
+    return deepResearchActive(state?.job) || Boolean(state && state.job === undefined);
+  }).map(card => card.id).sort().join(",");
+  useEffect(() => {
+    if (!selected || !activeCompanyIds) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const committedFields = new Map(activeCompanyIds.split(",").map(id => [
+      id, (deepStates[selected + ":" + id] ??
+        followUpCards.find(card => card.id === id)?.followUp)?.job?.changedFields?.join("|") ?? "",
+    ]));
+    async function poll() {
+      const ids = activeCompanyIds.split(",");
+      const statuses = await Promise.allSettled(ids.map(id =>
+        api(`customers/${id}/follow-up?runId=${encodeURIComponent(selected)}`, undefined, controller.signal)));
+      if (controller.signal.aborted) return;
+      const updates: Record<string, FollowUpState> = {};
+      let refreshSnapshot = false;
+      statuses.forEach((status, index) => {
+        if (status.status !== "fulfilled") return;
+        const state: FollowUpState = status.value;
+        updates[selected + ":" + ids[index]] = state;
+        const fields = state.job?.changedFields.join("|") ?? "";
+        if (!deepResearchActive(state.job) || committedFields.get(ids[index]) !== fields) refreshSnapshot = true;
+        committedFields.set(ids[index], fields);
+      });
+      if (Object.keys(updates).length) setDeepStates(previous => ({...previous, ...updates}));
+      if (refreshSnapshot) setDeepRevision(value => value + 1);
+      if (statuses.some(status => status.status === "rejected" || deepResearchActive(status.value.job)))
+        timer = setTimeout(poll, 3500);
+    }
+    timer = setTimeout(poll, 1800);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [selected, activeCompanyIds]);
   const isInterrupted =
     health?.remote &&
     health.runnerOnline === false &&
@@ -252,12 +370,50 @@ export default function Home() {
   const hasStarted =
     selectedResult?.run.status === "running" &&
     selectedResult.run.stage !== "已领取";
+  async function clearResearchRecords() {
+    setResetting(true);
+    setError("");
+    setResetNotice("");
+    try {
+      const { token, tasks } = await api("workbench/reset", { action: "preview" });
+      if (!window.confirm(`清空当前工作台的 ${tasks} 项任务，以及企业档案、候选、调查回执、事件、搜索历史和执行器任务缓存？系统会先保存备份（含历史 Excel）。正在运行或排队时无法清空。`)) return;
+      const receipt = await api("workbench/reset", { action: "confirm", token });
+      refreshGeneration.current++;
+      setRuns([]);
+      setCards([]);
+      setStats({});
+      setSelected("");
+      setResult(null);
+      setDetail(null);
+      setQuery("");
+      setGrade("");
+      setForm(value => ({ ...value, sourceRun: "" }));
+      lastSubmission.current = null;
+      const url = new URL(window.location.href);
+      url.searchParams.delete("run");
+      window.history.replaceState(null, "", url);
+      setResetNotice(`已清空挖掘记录。备份编号 ${receipt.backupId}`);
+      await refresh();
+    } catch (e) {
+      setError("清空未完成，请确认没有运行中的任务后重试。");
+      await refresh();
+    } finally {
+      setResetting(false);
+    }
+  }
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError("");
     try {
-      const values = { ...form, target: Number(form.target || "100") };
+      const { contactList, sourceRun, ...fields } = form;
+      const contactCompanies = contactList.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+        .map(line => {
+          const [name, location, website] = line.split("|").map(value => value.trim());
+          return { name, location, website };
+        });
+      const values = { ...fields, target: Number(form.target || "100"),
+        ...(form.mode === "contacts" ? (sourceRun ? { sourceRunId: sourceRun } : { contactCompanies }) : {}) };
       const input = JSON.stringify(values);
       if (lastSubmission.current?.input !== input)
         lastSubmission.current = { key: newRequestKey(), input };
@@ -269,7 +425,7 @@ export default function Home() {
       openRun(r.id);
       await refresh();
     } catch (e) {
-      setError(String(e));
+      setError("提交任务未完成，请核对输入后重试。");
     } finally {
       setBusy(false);
     }
@@ -290,17 +446,113 @@ export default function Home() {
       <p>{String(value || "尚未查明")}</p>
     </section>
   );
+  const taskCards = new Map<string, Row>(followUpCards.map(card => [card.id, card]));
+  const allTaskCustomers = tab === "tasks" ? customerSummaries([...taskCards.values()]) : [];
+  const taskCustomers = allTaskCustomers.filter(customer =>
+    (!query || JSON.stringify(customer).toLowerCase().includes(query.toLowerCase())) &&
+    (!grade || (customer.grade || "未评级") === grade));
+  const canSupplement = hasFinished && health?.role === "operator";
+  const contactFill = contactFillByRun[selected];
+  const batchPending = batchPendingByRun[selected] ?? false;
+  const batch = contactFill?.batch;
+  const batchActive = Boolean(batch && batch.queued + batch.running > 0);
+  const batchStatus = batchPending ? "提交中…" :
+    batchActive && batch ? `进行中 · 已结束 ${batch.total - batch.queued - batch.running}/${batch.total} 家 · 三项齐全 ${batch.filled} 家` :
+    batchErrors[selected] || (batch && (batch.total > 0 && batch.failed === batch.total ? contactFillFailure :
+      `三项齐全 ${batch.filled} 家 · 部分补齐 ${batch.partial} 家 · 未补齐 ${Math.max(0, batch.incomplete - batch.partial)} 家 · 失败 ${batch.failed} 家`));
+  async function supplementTaskContacts() {
+    const runId = selected;
+    if (!runId || batchInFlight.current.has(runId) || !contactFill?.enabled || !contactFill.eligible || batchActive) return;
+    const requestId = batchKeys.current.get(runId) ?? newFollowUpKey();
+    batchKeys.current.set(runId, requestId);
+    batchInFlight.current.add(runId);
+    setBatchPendingByRun(previous => ({...previous, [runId]: true}));
+    setBatchErrors(previous => ({...previous, [runId]: ""}));
+    try {
+      const state: ContactFill = await api(`runs/${runId}/contact-fill`, {requestId});
+      setContactFillByRun(previous => ({...previous, [runId]: state}));
+      batchKeys.current.delete(runId);
+      setDeepRevision(value => value + 1);
+    } catch (error) {
+      setBatchErrors(previous => ({...previous, [runId]: contactFillFailure}));
+      if (error instanceof Error && "status" in error && typeof error.status === "number" && error.status < 500)
+        batchKeys.current.delete(runId);
+    } finally {
+      batchInFlight.current.delete(runId);
+      setBatchPendingByRun(previous => ({...previous, [runId]: false}));
+    }
+  }
+  useEffect(() => {
+    if (tab !== "tasks" || !selected || !selectedResult) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let batchWasActive = batchActive;
+    async function refreshContactFill() {
+      try {
+        const state: ContactFill = await api(`runs/${selected}/contact-fill`, undefined, controller.signal);
+        if (controller.signal.aborted || batchInFlight.current.has(selected)) return;
+        setContactFillByRun(previous => ({...previous, [selected]: state}));
+        const active = Boolean(state.batch && state.batch.queued + state.batch.running > 0);
+        const progress = state.batch && [state.batch.id, state.batch.queued, state.batch.running,
+          state.batch.completed, state.batch.updated, state.batch.failed, state.batch.incomplete,
+          state.batch.filled, state.batch.partial].join(":");
+        const previous = batchObservations.current.get(selected);
+        if (progress) batchObservations.current.set(selected, progress);
+        if ((batchWasActive && !active) || (progress && previous !== undefined && progress !== previous))
+          setDeepRevision(value => value + 1);
+        batchWasActive = active;
+        if (active) timer = setTimeout(refreshContactFill, 3500);
+      } catch {
+        if (!controller.signal.aborted && batchWasActive) timer = setTimeout(refreshContactFill, 3500);
+      }
+    }
+    void refreshContactFill();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [selected, selectedResult?.run.id, tab, deepRevision]);
+  const serverMetrics = contactFill?.metrics;
+  const taskCounts = serverMetrics ? {
+    companies: serverMetrics.companies, plants: serverMetrics.sites, contacts: serverMetrics.named, direct: serverMetrics.direct,
+  } : {
+    companies: allTaskCustomers.length,
+    plants: allTaskCustomers.reduce((count, row) => count + row.facilities.length, 0),
+    contacts: allTaskCustomers.filter(row => row.contacts.length > 0).length,
+    direct: allTaskCustomers.filter(customerHasDirectContact).length,
+  };
+  const detail = openedDetail && ((tab === "tasks" ? followUpCards : cards).find(card =>
+    card.id === openedDetail.id && card.run_id === openedDetail.run_id) ?? openedDetail);
   const detailDossier = detail ? disclosedDossier(detail.dossier) : undefined;
-  const detailPeople = detailDossier ? dossierPeople(detailDossier) : [];
+  const libraryCustomers = tab === "library" ? customerSummaries(cards as Row[]) : [];
+  const shownLibraryCustomers = libraryCustomers.filter(customer => shown.some((card: Row) => customer.cardIds.includes(card.id)));
+  const detailCompany = detail && (tab === "tasks" ? allTaskCustomers : libraryCustomers)
+    .find(customer => customer.cardIds.includes(detail.id));
+  const detailCards = tab === "tasks" ? taskCards : new Map<string, Row>((cards as Row[]).map(card => [card.id,card]));
+  const contactDossiers = detailCompany ? detailCompany.cardIds.flatMap(id => {
+    const card = detailCards.get(id);
+    return card ? [disclosedDossier(card.dossier)] : [];
+  }) : detailDossier ? [detailDossier] : [];
+  const contactDisclosures = contactDossiers.flatMap(dossier => dossier.disclosures ?? []);
+  const detailPeople = detailCompany?.keyPeople ?? (detailDossier ? displayedKeyContacts(detailDossier) : []);
+  const detailAddresses = detailCompany?.addressRecords ?? detailDossier?.addresses ?? [];
+  const detailFacilities = detailCompany?.facilities ?? detailDossier?.discoveryResult?.facilities ?? [];
+  const detailOtherContacts = detailDossier ? displayedOtherWorkContacts(detailDossier) : [];
   const detailDisclosures = detailDossier?.disclosures ?? [];
-  const detailWebsiteDisclosure = !detail?.dossier.website && detailDisclosures.find(item =>
-    ["website", "brandWebsite"].includes(item.field) && item.value === detailDossier?.website);
+  const detailWebsite = detailCompany?.resultWebsite ?? detailDossier?.website ?? "";
+  const detailWebsiteDossier = contactDossiers.find(dossier => dossier.website === detailWebsite);
+  const detailWebsiteDisclosure = detailWebsiteDossier?.websiteEvidence ? undefined : contactDisclosures.find(item =>
+    ["website", "brandWebsite"].includes(item.field) && item.value === detailWebsite);
+  const detailWebsiteSource = detailWebsiteDossier?.websiteEvidence?.sourceUrl || detailWebsiteDisclosure?.sourceUrl;
   const detailPurchase: Dossier["purchaseAssessment"] = detail?.dossier.purchaseAssessment;
   const detailProjects: NonNullable<Dossier["projectSignals"]> = detail?.dossier.projectSignals ?? [];
   const detailPendingProjects: NonNullable<Dossier["unverifiedProjectSignals"]> =
     detail?.dossier.unverifiedProjectSignals ?? [];
-  const detailActivity = detail && recentOperatingFact(detail.dossier);
+  const detailActivity = detail && displayedOperatingFact(detail.dossier);
   const detailContacts: Dossier["contacts"] = detailDossier?.contacts ?? [];
+  const certifiedOfficeMail = new Set(detailCompany?.contactFillOfficeEmails ?? []);
+  const detailCompanyChannels = detailCompany ? [...detailCompany.companyChannels,
+    ...detailContacts.filter(channel => contactPriority(channel) === 3)] : detailContacts;
   const pendingContacts: Dossier["contacts"] = [
     ...(detail?.dossier.unverifiedContacts ?? []),
     ...detailContacts.filter(contactNeedsVerification),
@@ -317,7 +569,7 @@ export default function Home() {
         <nav>
           {[
             ["overview", "工作概览"],
-            ["new", "发起深度调查"],
+            ["new", "发起调查"],
             ["tasks", "任务与交付"],
             ["library", "客户档案库"],
           ].map(([id, label], i) => (
@@ -367,7 +619,7 @@ export default function Home() {
         </header>
         {error && (
           <div role="alert" className="error">
-            {displayExecutionText(error)}
+            {error}
             <button onClick={() => setError("")}>关闭</button>
           </div>
         )}
@@ -381,7 +633,7 @@ export default function Home() {
                 setError("");
                 await refresh();
               } catch (e) {
-                setError(String(e));
+                setError("登录失败，请核对访问密码后重试。");
               }
             }}
           >
@@ -413,6 +665,14 @@ export default function Home() {
                 <button onClick={() => setTab("new")}>
                   发起一轮调查 <span>↗</span>
                 </button>
+                {health.canReset && (
+                  <button type="button" className="secondary"
+                    disabled={resetting || busy || runs.some(run => ["queued", "running"].includes(run.status))}
+                    onClick={() => void clearResearchRecords()}>
+                    {resetting ? "正在清空…" : "清空挖掘记录"}
+                  </button>
+                )}
+                {resetNotice && <p role="status">{resetNotice}</p>}
               </div>
               <div className="hero-number">
                 <strong>{cards.length.toString().padStart(2, "0")}</strong>
@@ -498,12 +758,14 @@ export default function Home() {
                   value={form.mode}
                   onChange={(e) => setForm({ ...form, mode: e.target.value })}
                 >
-                  <option value="discover">发现新客户</option>
+                  <option value="discover_contacts">发现新客户并补全商务联系</option>
+                  <option value="discover">仅发现企业名单</option>
                   <option value="refresh">补全 / 更新已有档案</option>
+                  <option value="contacts">逐家补全商务联系</option>
                 </select>
               </label>
-              <label>
-                期望深查企业数
+              {form.mode !== "contacts" && <label>
+                期望企业数
                 <input
                   type="number"
                   min="1"
@@ -511,7 +773,7 @@ export default function Home() {
                   value={form.target}
                   onChange={(e) => setForm({ ...form, target: e.target.value })}
                 />
-              </label>
+              </label>}
               <label>
                 本轮时间上限
                 <select
@@ -528,6 +790,28 @@ export default function Home() {
                 </select>
               </label>
             </div>
+            {form.mode === "contacts" && <>
+              <label>
+                企业来源
+                <select value={form.sourceRun} onChange={(e) => {
+                  const prior = runs.find(run => run.id === e.target.value);
+                  setForm({ ...form, sourceRun: e.target.value,
+                    ...(prior ? { country: prior.input.country, type: prior.input.type, product: prior.input.product } : {}) });
+                }}>
+                  <option value="">手工输入企业名单</option>
+                  {runs.filter(run => ["completed", "partial"].includes(run.status))
+                    .map(run => <option key={run.id} value={run.id}>
+                      {run.input.country} · {run.input.type || run.input.product} · {stamp(run.updated_at)}
+                    </option>)}
+                </select>
+              </label>
+              {!form.sourceRun && <label>
+                企业名单（每行一家）
+                <textarea rows={5} required value={form.contactList}
+                  onChange={(e) => setForm({ ...form, contactList: e.target.value })}
+                  placeholder="企业名称，遇到同名可写 企业名称 | 城市 | 官网" />
+              </label>}
+            </>}
             <label>
               补充条件、排除项或指定企业（非必填）
               <textarea
@@ -546,7 +830,7 @@ export default function Home() {
                 ["queued", "running"].includes(run.status),
               )}
             >
-              {busy ? "正在提交…" : "开始挖掘"}
+              {busy ? "正在提交…" : form.mode === "contacts" ? "开始补全" : "开始挖掘"}
             </button>
           </form>
         )}
@@ -617,7 +901,7 @@ export default function Home() {
                         result.run.status === "queued" ? (
                           "等待领取"
                         ) : (
-                          displayExecutionText(result.run.stage)
+                          workbenchStage(result.run.stage || "")
                         )
                       ) : (
                         statuses[result.run.status]
@@ -636,7 +920,7 @@ export default function Home() {
                         </strong>
                         <span>
                           {result.cards.length > 0
-                            ? `已生成 ${result.cards.length} 张客户卡片`
+                            ? `已保存 ${result.cards.length} 份原始档案`
                             : "本次暂无客户卡片"}
                         </span>
                       </div>
@@ -663,14 +947,17 @@ export default function Home() {
                 </p>
                 {result.progress && (
                   <p className="note" aria-live="polite">
-                    已发现 {result.progress.discovered ?? "—"} 家{" · "}已建档{" "}
-                    {result.progress.saved} 家{" · "}首轮交卷{" "}
-                    {result.progress.firstSubmitted ?? "—"} 家{" · "}二轮完成{" "}
-                    {result.progress.secondCompleted ?? "—"} 家{" · "}更新于{" "}
+                    {result.run.input.mode === "contacts" ? "指定补全" : "已发现"} {result.progress.discovered ?? "—"} 家{" · "}已建档{" "}
+                    {result.progress.saved} 家{" · "}{result.progress.workflow === "customer-explore-pro"
+                      ? `原文支持 ${result.progress.eligible} 家`
+                      : result.progress.companyList
+                      ? `原文支持 ${result.progress.eligible} 家`
+                      : `首轮交卷 ${result.progress.firstSubmitted ?? "—"} 家 · 二轮完成 ${result.progress.secondCompleted ?? "—"} 家`}
+                    {" · "}更新于{" "}
                     {stamp(result.run.updated_at)}
                   </p>
                 )}
-                {result.progress && result.cards.length > 0 && (
+                {result.run.input.mode !== "contacts" && result.progress && result.cards.length > 0 && (
                   <p className="note">去重计入目标 {result.progress.eligible}/{result.run.input.target} 家
                     {" · "}已匹配 {result.progress.matched} 家{" · "}首轮筛除 {result.progress.excludedAfterFirst} 家
                     {" · "}建档后排除 {result.progress.excludedInDossiers} 家
@@ -682,7 +969,7 @@ export default function Home() {
                     档案证据有缺口 {result.progress.evidence.dossiersWithGaps}{" "}
                     家{" · "}暂无可展示官网 {result.progress.evidence.websiteMissing} 家
                     （独立核实 {result.progress.evidence.websiteIndependentlyVerified} 家）
-                    {" · "}暂无可展示个人直联 {result.progress.evidence.noDirectContact} 家
+                    {" · "}暂无可展示关键联系人直联 {result.progress.evidence.noDirectContact} 家
                     （独立核实 {result.cards.length - result.progress.evidence.noVerifiedDirectContact} 家）
                   </p>
                 )}
@@ -690,19 +977,14 @@ export default function Home() {
                   (item: { company: string; reason: string }) => (
                     <p className="note" key={item.company}>
                       二轮未完成 · {item.company} ·{" "}
-                      {displayExecutionText(item.reason)}
+                      {workbenchNote(item.reason, "调查未完成，已有资料已保留")}
                     </p>
                   ),
                 )}
                 <p>
                   {isInterrupted
                     ? "执行器已离线。已入库资料仍保留，等待执行器恢复。"
-                    : displayExecutionText(
-                        (result.run.summary || "").replace(
-                          /深查完成且匹配\s*\d+\s*家。?/g,
-                          "",
-                        ),
-                      ) ||
+                    : workbenchRunOutcome(result.run.status, result.run.summary || "") ||
                       (result.run.status === "queued"
                         ? runs.some(
                             (run) =>
@@ -729,7 +1011,7 @@ export default function Home() {
                         }
                         await refresh();
                       } catch (e) {
-                        setError(String(e));
+                        setError("任务操作未完成，请稍后重试。");
                       }
                     }}
                   >
@@ -750,12 +1032,9 @@ export default function Home() {
                     {result.events.map((e: any) => (
                       <div key={e.id}>
                         <small>
-                          {stamp(e.created_at)} /{" "}
-                          {e.kind === "codex"
-                            ? "执行器回执"
-                            : displayExecutionText(e.kind)}
+                          {stamp(e.created_at)}
                         </small>
-                        <p>{displayExecutionText(e.message)}</p>
+                        <p>{workbenchEvent(e.kind)}</p>
                       </div>
                     ))}
                   </div>
@@ -769,17 +1048,15 @@ export default function Home() {
             <div className="section-head">
               <h2 id={tab === "tasks" ? "task-cards" : undefined}>
                 {tab === "tasks" ? "本次客户卡片" : "企业档案"}{" "}
-                <small>{shown.length}</small>
+                <small>{tab === "tasks" ? taskCustomers.length : shownLibraryCustomers.length}</small>
               </h2>
               <div className="customer-exports">
-                {tab === "tasks" && selectedResult?.excelReady && (
-                  <a
+                {tab === "tasks" && selectedResult?.excelReady && (<><a
                     className="secondary excel-export"
                     href={`/api/runs/${selected}/excel`}
                   >
-                    导出 Excel
-                  </a>
-                )}
+                    下载客户清单
+                  </a><a href={`/api/runs/${selected}/excel?original=1`}>原始附件</a></>)}
                 <a
                   href={
                     "/api/export?" +
@@ -812,132 +1089,116 @@ export default function Home() {
                 ))}
               </select>
             </div>
+            {tab === "tasks" && <div className="task-result-overview">
+              <div className="task-result-metrics">
+                <dl aria-label="本次任务汇总">
+                  <div><dt>公司数</dt><dd>{taskCounts.companies}<small>家</small></dd></div>
+                  <div><dt>厂址数</dt><dd>{taskCounts.plants}<small>处</small></dd></div>
+                  <div><dt>有联系人</dt><dd>{taskCounts.contacts}<small>家</small></dd></div>
+                  <div><dt>有关键联系人直联</dt><dd>{taskCounts.direct}<small>家</small></dd></div>
+                </dl>
+                <p>本次任务全部结果 · 当前显示 {taskCustomers.length} 家 · 厂址按记录地点去重 · 直联仅计本人公开电话或邮箱</p>
+              </div>
+              {canSupplement && <div className="task-profile-actions">
+                <button type="button" disabled={batchPending || batchActive || !contactFill?.enabled || !contactFill.eligible}
+                  title="仅查本次任务各公司缺失的关键联系人本人直联、官网或公司官方邮箱"
+                  onClick={() => void supplementTaskContacts()}>批量补齐</button>
+                {batchStatus && <span role="status">{batchStatus}</span>}
+              </div>}
+            </div>}
             <div className={tab === "tasks" ? "cards task-cards" : "cards"}>
-              {shown.map((c: Row) => {
+              {tab === "tasks" ? taskCustomers.map(customer => {
+                const id = customer.card.id;
+                const plantSites = customer.facilities.map(site => site.site).join("、");
+                const officialWebsite = customer.resultWebsite;
+                const officialEmails = customer.contactFillOfficeEmails;
+                const request = selected + ":" + id;
+                const actions = customer.cardIds.map(memberId => ({
+                  state: deepStates[selected + ":" + memberId] ?? taskCards.get(memberId)?.followUp,
+                  pending: deepPending[selected + ":" + memberId],
+                }));
+                const states = actions.flatMap(action => action.state ? [action.state] : []);
+                const followUp = states.find(state => deepResearchActive(state.job)) ??
+                  states.find(state => state.job) ?? states[0];
+                const qualification = followUp?.contactFill ?? actions[0].state?.contactFill;
+                const deep = followUp?.job;
+                const pending = actions.some(action => action.pending);
+                const submitError = deepErrors[request];
+                const canDig = canSupplement && contactFill?.enabled !== false && actions[0].state?.enabled !== false;
+                const canSubmit = canDig && qualification?.eligible === true &&
+                  !pending && !batchPending && !deepResearchActive(deep);
+                const missing = contactFillGapLabel(qualification);
+                const progress = followUp || qualification ? contactFillStatus({...followUp, contactFill: qualification}) : "";
+                const status = pending ? "提交中…" : (deepResearchActive(deep) ? progress : submitError || progress) ||
+                  (canDig && !qualification ? "补齐状态暂未加载" : "");
+                return (
+                  <div className="task-card-row" key={id}>
+                    <article className="customer task-profile">
+                      <header className="task-profile-header">
+                        <h3>{customer.name}</h3>
+                        <span className="task-profile-grade">{customer.grade || "未评级"}</span>
+                        <span className="task-profile-region">{customer.region || "地区未核实"}</span>
+                        <button className="text task-profile-detail" onClick={() => setDetail(customer.card)}
+                          aria-label={`完整档案 · ${customer.name}`}>完整档案 →</button>
+                      </header>
+                      <div className="task-profile-facts">
+                        <span><strong>{customer.websiteKind ? customer.websiteKind + "：" : !customer.contactFillWebsite && officialWebsite ? "网站线索（归属待核）：" : "官网："}</strong>{officialWebsite ?
+                          <Link url={officialWebsite} label={new URL(officialWebsite).host} /> : "未核实"}</span>
+                        <span><strong>{officialEmails.length || !customer.officeEmails.length ? "官方邮箱：" : "企业或部门邮箱："}</strong>
+                          {customer.resultOfficeEmails.join("、") || "未核实"}</span>
+                        <span className="task-profile-site" title={plantSites || undefined}><strong>厂址：</strong>{plantSites || "未核实"}</span>
+                      </div>
+                      {customer.contacts.length > 0 && <div className="task-profile-contacts">
+                        {customer.contacts.map((person, index) => (
+                          <div className="task-profile-person" key={person.name}>
+                            <span><strong>关键联系人{index === 0 ? "A" : "B"}：</strong>{person.name}</span>
+                            <span><strong>职位：</strong>{person.role || "未核实"}</span>
+                            <span><strong>邮箱：</strong>{person.emails.join("、") || "未核实"}</span>
+                            <span><strong>电话：</strong>{person.phones.join("、") || "未核实"}</span>
+                          </div>
+                        ))}
+                      </div>}
+                      {!customer.contacts.length && <p className="task-profile-no-person">关键联系人：未核实</p>}
+                      {customer.contactLeads.map(item => <p className="task-profile-no-person" key={`lead-${item.name}-${item.value}-${item.purpose}-${item.date}`}>
+                        <strong>联系人线索：</strong>{[item.name,item.value,item.purpose,item.date].filter(Boolean).join(" · ")}{" "}
+                        <Link url={item.sourceUrl} label="来源" />
+                      </p>)}
+                      {customer.routingChannels.map(item => <p className="task-profile-no-person" key={`routing-${item.value}`}>
+                        <strong>{item.purpose}：</strong>{item.value}{" "}<Link url={item.sourceUrl} label="来源" />
+                        {item.reviewBasis === "indexed-cross-reference" && item.recordKey && <>{" "}<Link url={item.recordKey} label="交叉来源" /></>}
+                      </p>)}
+                    </article>
+                    {(canDig || deep || pending || submitError) && <div className="task-profile-actions">
+                      {canDig && <button type="button" className="secondary" aria-label={`补齐联系人 · ${customer.name}`}
+                        disabled={!canSubmit} title={status !== contactFillFailure && missing ? "仅补缺项：" + missing : undefined}
+                        onClick={() => { if (canSubmit) void digCustomer(id); }}>补齐联系人</button>}
+                      {status && <span role="status">{status}</span>}
+                    </div>}
+                  </div>
+                );
+              }) : shownLibraryCustomers.map(customer => {
+                const c = customer.card;
                 const d = disclosedDossier(c.dossier);
-                const siteDisclosure = !c.dossier.website && d.disclosures?.find(item =>
-                  ["website", "brandWebsite"].includes(item.field) && item.value === d.website);
                 const gradeLabel = customerGrade(d);
                 const hasEvidenceGap = d.depth !== "complete" || d.gaps.length > 0 ||
                   d.fieldAudit?.some((item) => !["已核实", "来源已披露"].includes(item.status));
-                const contacts: Dossier["contacts"] = d.contacts;
-                const keyContact = dossierPeople(d)[0];
-                const contactText = keyContact
-                  ? [keyContact.name, keyContact.role || "职位待核实"].join(
-                      " · ",
-                    )
-                  : "暂未核实";
-                const activityFact = recentOperatingFact(d);
-                const channel = contacts
-                  .filter(
-                    (c) =>
-                      c.kind !== "person" &&
-                      c.channel &&
-                      !contactNeedsVerification(c) &&
-                      contactPriority(c) < 3,
-                  )
-                  .sort((a, b) => contactPriority(a) - contactPriority(b))[0];
-                if (tab === "tasks") {
-                  const region = `${d.country} / ${d.city || "城市待核实"}`;
-                  const summary = (
-                    d.business ||
-                    d.fit ||
-                    "业务情况待核实"
-                  ).replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/g, "$1");
-                  const tags = profileTags(d.tags).slice(0, 5);
-                  return (
-                    <article className="customer task-customer" key={c.id}>
-                      <span
-                        className="task-customer-grade"
-                        data-grade={gradeLabel}
-                        title={`${d.enterpriseRating ? "企业初评" : "历史等级"} ${gradeLabel}`}
-                      >
-                        {gradeLabel}
-                      </span>
-                      <div className="task-customer-body">
-                        <div className="task-customer-identity">
-                          <h2 title={d.name}>{d.name}</h2>
-                          <small title={region}>{region}</small>
-                        </div>
-                        <div className="tags">
-                          <span className="tag">
-                            {d.match === "matched" ? "业务匹配" : "待核实"}
-                          </span>
-                          <span className="tag">
-                            {hasEvidenceGap ? "档案证据有缺口" : "档案无已记录缺口"}
-                          </span>
-                        </div>
-                        <span className="score">
-                          {(d.projectRating ? d.purchaseAssessment?.score : d.score) ?? "—"}
-                          <small>/ 9</small>
-                        </span>
-                        <button
-                          className="text"
-                          onClick={() => setDetail(c)}
-                          aria-label={`完整档案 · ${d.name}`}
-                        >
-                          完整档案 →
-                        </button>
-                        <div className="task-customer-preview">
-                          {tags.length > 0 && (
-                            <div className="tags task-customer-profile-tags">
-                              {tags.map((tag) => (
-                                <span key={tag} className="tag">
-                                  {tag}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                          <p>{summary}</p>
-                          <div className="task-customer-channels">
-                            <span>
-                              <b>官网</b> <Link url={d.website} />
-                              {siteDisclosure && <> · {disclosureLabel(siteDisclosure)}</>}
-                            </span>
-                            {d.addresses[0] && (
-                              <span><b>地址</b> {d.addresses[0].address}
-                                {d.addresses[0].type.startsWith("来源已披露") && " · 来源已披露"}
-                              </span>
-                            )}
-                            <span>
-                              <b>联系</b>{" "}
-                              {channel
-                                ? [channel.role, channel.channel]
-                                    .filter(Boolean)
-                                    .join(" · ") + (channel.status.startsWith("来源已披露") ? " · 来源已披露" : "")
-                                : "暂无已核实的业务联系渠道"}
-                            </span>
-                            <span>
-                              <b>关键联系人</b> {contactText}
-                              {keyContact?.channels.some(item => item.status.startsWith("来源已披露")) && " · 直联由来源披露"}
-                              {keyContact && !keyContact.channels.length
-                                ? " · 无已核实直联"
-                                : ""}
-                            </span>
-                            <span>
-                              <b>经营活跃</b>{" "}
-                              {activityFact
-                                ? `活跃 · ${activityFact.eventDate}`
-                                : "未核到近期经营证据"}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                }
+                const activityFact = displayedOperatingFact(d);
+                const contacts = customer?.contacts ?? [];
+                const contactStatus = keyContactStatusLabel(d);
+                const office = customer?.resultOfficeEmails ?? [];
+
                 return (
                   <article className="customer" key={c.id}>
                     <div className="section-head">
                       <small>
-                        {d.country} / {d.city || "城市待核实"}
+                        {customer?.region || [d.country,d.city || "城市待核实"].join(" / ")}
                       </small>
                       <span className="score">
                         {(d.projectRating ? d.purchaseAssessment?.score : d.score) ?? "—"}
                         <small>/ 9</small>
                       </span>
                     </div>
-                    <h2>{d.name}</h2>
+                    <h2>{customer?.name || d.name}</h2>
                     <div className="tags">
                       <span className="tag">{gradeLabel}</span>
                       <span className="tag">
@@ -958,30 +1219,31 @@ export default function Home() {
                     <dl>
                       <dt>地址</dt>
                       <dd>
-                        {d.addresses[0]?.address || "已查未找到 / 详见缺口"}
+                        {customer?.addresses.join("、") || "已查未找到 / 详见缺口"}
                       </dd>
-                      <dt>网站</dt>
+                      {customer.sites.length > 0 && <>
+                        <dt>厂址</dt>
+                        <dd className="task-profile-site" title={customer.sites.join("、")}>{customer.sites.join("、")}</dd>
+                      </>}
+                      <dt>{customer.contactFillWebsite ? "官网" : "网站线索"}</dt>
                       <dd>
-                        <Link url={d.website} />
+                        <Link url={customer?.resultWebsite || ""} />
                       </dd>
                       <dt>体量</dt>
                       <dd>{d.size || "待核实"}</dd>
                       <dt>活跃</dt>
                       <dd>
                         {activityFact
-                          ? `活跃 · ${activityFact.claim}（${activityFact.eventDate}）`
+                          ? `活跃 · ${activityFact.claim}（${activityFact.eventDate}${activityFact.disclosed ? " · 来源已披露" : ""}）`
                           : "未核到近期经营证据"}
                       </dd>
-                      <dt>联系</dt>
-                      <dd>
-                        {channel
-                          ? [channel.role, channel.channel]
-                              .filter(Boolean)
-                              .join(" · ")
-                          : "暂无已核实的业务联系渠道"}
-                      </dd>
+                      <dt>{customer?.contactFillOfficeEmails.length ? "官方邮箱" : "企业渠道"}</dt>
+                      <dd>{office.join("、") || customer?.officePhones.join("、") || "暂无已核实的业务联系渠道"}</dd>
                       <dt>关键联系人</dt>
-                      <dd>{contactText}</dd>
+                      <dd>{contacts.length ? contacts.map((person,index) => (
+                        <div key={person.name}>{["AB"[index], person.name, person.role, ...person.emails, ...person.phones]
+                          .filter(Boolean).join(" · ")}</div>
+                      )) : "暂未核实"}{contactStatus && ` · ${contactStatus}`}</dd>
                     </dl>
                     <div className="card-foot">
                       <small>
@@ -995,7 +1257,7 @@ export default function Home() {
                 );
               })}
             </div>
-            {!shown.length && (
+            {!(tab === "tasks" ? taskCustomers.length : shownLibraryCustomers.length) && (
               <div className="empty panel">
                 {health.remote
                   ? "当前没有可展示的客户卡片。执行器回传后，结果会显示在这里。"
@@ -1020,18 +1282,18 @@ export default function Home() {
                 关闭 ×
               </button>
               <small>COMPANY DOSSIER / {detail.id}</small>
-              <h1>{detail.dossier.name}</h1>
+              <h1>{detailCompany?.name || detail.dossier.name}</h1>
+              {detail.dossier.researchStatus && <p className="note">{workbenchNote(detail.dossier.researchStatus, "调查未完成")}</p>}
               <p>
-                官网 <Link url={detailDossier?.website ?? ""} />
+                {detailWebsite && !detailCompany?.contactFillWebsite ? "网站线索（归属待核）" : "官网"} <Link url={detailWebsite} />
                 {detailWebsiteDisclosure && <> · {disclosureLabel(detailWebsiteDisclosure)}</>}
-                {detailDossier?.website &&
-                  detailDossier.websiteEvidence?.sourceUrl && (
+                {detailWebsite && detailWebsiteSource && (
                     <>
                       {" "}
                       ·{" "}
                       <Link
-                        url={detailDossier.websiteEvidence.sourceUrl}
-                        label={detailWebsiteDisclosure ? "披露原文" : "官网归属依据"}
+                        url={detailWebsiteSource}
+                        label={detailWebsiteDisclosure || !detailCompany?.contactFillWebsite ? "披露原文" : "官网归属依据"}
                       />
                     </>
                   )}
@@ -1055,8 +1317,8 @@ export default function Home() {
                   </span>
                 ))}
               </div>
+              {field("business", "企业画像", detailCompany?.explicitProfile || detailDossier?.business || detailCompany?.profile)}
               {[
-                ["business", "业务"],
                 ["identityEvidence", "主体依据"],
                 ["fit", "设备适配"],
                 ["size", "体量"],
@@ -1064,8 +1326,10 @@ export default function Home() {
                 ["opportunity", "机会与推断"],
                 ["suggestion", "开发建议"],
               ].map(([k, l]) => field(k, l, detailDossier?.[k as keyof Dossier]))}
-              {detailDisclosures.filter(item => item.field === "business" || item.field === "size").map(item => (
-                <p key={item.field + item.value}>{item.value} · {disclosureLabel(item)}{" "}
+              {detailDisclosures.filter(item => item.field in profileDisclosureLabels).map(item => (
+                <p key={JSON.stringify([item.field, item.value, item.date, item.purpose, item.sourceUrl])}>
+                  {profileDisclosureLabels[item.field as keyof typeof profileDisclosureLabels]} · {disclosureLabel(item)}
+                  {" · 原文："}{item.value}{" "}
                   <Link url={item.sourceUrl} label="披露原文" />
                 </p>
               ))}
@@ -1083,7 +1347,7 @@ export default function Home() {
                     <p key={i}>
                       {[project.eventDate || (project.sourceDate ? `发布 ${project.sourceDate} · 事件日期待核` : "事件日期待核"),
                         project.projectId, project.project, project.location, project.equipment,
-                        project.verificationNote]
+                        workbenchNote(project.verificationNote)]
                         .filter(Boolean).join(" · ")}{" "}
                       <Link url={project.sourceUrl} label="项目原文" />
                     </p>
@@ -1091,8 +1355,19 @@ export default function Home() {
                   {detailPendingProjects.map((project, i) => (
                     <p key={i}>
                       {["项目待核", project.projectId, project.project, project.location,
-                        project.verificationNote, project.nextQuestion].filter(Boolean).join(" · ")}{" "}
+                        workbenchNote(project.verificationNote), project.nextQuestion].filter(Boolean).join(" · ")}{" "}
                       <Link url={project.sourceUrl} label="待核出处" />
+                    </p>
+                  ))}
+                </section>
+              )}
+              {detailDisclosures.some(item => item.field === "project") && (
+                <section className="detail-field">
+                  <h3>公开披露的项目进展</h3>
+                  {detailDisclosures.filter(item => item.field === "project").map(item => (
+                    <p key={item.sourceUrl + item.value}>
+                      {[item.purpose, item.value, item.eventDate && "事件日期 " + item.eventDate, item.date && "来源日期 " + item.date, "买方与采购窗口待核"].filter((value, index, list) => value && list.indexOf(value) === index).join(" · ")}{" "}
+                      <Link url={item.sourceUrl} label="披露原文" />
                     </p>
                   ))}
                 </section>
@@ -1102,23 +1377,38 @@ export default function Home() {
                 {detailActivity ? (
                   <p>
                     活跃 · {detailActivity.eventDate} · {detailActivity.claim}{" "}
-                    <Link url={detailActivity.sourceUrl} label="经营证据" />
+                    <Link url={detailActivity.sourceUrl} label={detailActivity.disclosed ? "来源已披露" : "经营证据"} />
                   </p>
                 ) : (
                   <p>不活跃 · 本轮未核到近 24 个月的相关经营证据</p>
                 )}
               </section>
-              <h2>人员与公开工作直联</h2>
+              {detailDisclosures.filter(item => item.field === "activity" && item.purpose !== detailActivity?.claim).map(item => (
+                <p key={item.sourceUrl + item.value}>{[item.date, item.purpose, item.value].filter((value, index, list) => value && list.indexOf(value) === index).join(" · ")}{" "}
+                  <Link url={item.sourceUrl} label="来源已披露" />
+                </p>
+              ))}
+              {detailDossier && qualifiedContactFindings(detailDossier).length > 0 && (
+                <section className="detail-field">
+                  <h3>公开渠道核查</h3>
+                  {qualifiedContactFindings(detailDossier).map(item => (
+                    <p key={item.field}>{item.field} · 本轮已查未找到 · {workbenchNote(item.detail)}</p>
+                  ))}
+                </section>
+              )}
+              <h2>关键联系人与公开工作直联</h2>
+              {detailDossier && (!detailCompany || detailCompany.cardIds.length === 1 || !detailPeople.length) &&
+                keyContactStatusLabel(detailDossier) && <p>{keyContactStatusLabel(detailDossier)}</p>}
               {detailPeople.length ? (
                 detailPeople.map((person) => (
                   <div key={person.name}>
                     <p>
                       {person.name} · {person.role || "职位待核实"}
-                      {person.role && detailDisclosures.some(item => item.field === "role" &&
+                      {person.role && contactDisclosures.some(item => item.field === "role" &&
                         item.name === person.name && item.value === person.role && item.sourceUrl === person.sourceUrl) &&
                         "（职位由来源披露）"} ·{" "}
                       {person.channels.length ? "有公开个人渠道" : "个人直联未核实"}{" "}
-                      <Link url={person.sourceUrl} label={detailDisclosures.some(item => item.field === "person" &&
+                      <Link url={person.sourceUrl} label={contactDisclosures.some(item => item.field === "person" &&
                         item.value === person.name && item.sourceUrl === person.sourceUrl) ? "来源已披露" : "人员出处"} />
                     </p>
                     {person.channels.map((c, i) => (
@@ -1126,8 +1416,8 @@ export default function Home() {
                         {c.channel.includes("@") ? "个人工作邮箱" : c.channel.startsWith("http") ? "公开职业渠道" : "个人工作电话"} · {c.channel}{" "}
                         <Link url={c.sourceUrl} label="渠道出处" />
                         {c.status.startsWith("来源已披露") && <>
-                          {" · "}{detailDisclosures.find(item => item.value === c.channel && item.name === c.name)?.purpose}
-                          {" · "}{detailDisclosures.find(item => item.value === c.channel && item.name === c.name)?.date}
+                          {" · "}{contactDisclosures.find(item => item.value === c.channel && item.name === c.name)?.purpose}
+                          {" · "}{contactDisclosures.find(item => item.value === c.channel && item.name === c.name)?.date}
                           {" · "}{c.status}
                         </>}
                       </p>
@@ -1135,19 +1425,25 @@ export default function Home() {
                   </div>
                 ))
               ) : (
-                <p>尚未核实人员</p>
+                <p>尚未核实关键联系人</p>
               )}
+              {detailOtherContacts.length > 0 && <>
+                <h2>其他具名工作联系</h2>
+                {detailOtherContacts.map(c => <p key={c.name + c.channel}>
+                  {[c.name, c.role, c.channel].filter(Boolean).join(" · ")} <Link url={c.sourceUrl} label="来源" />
+                </p>)}
+              </>}
               <h2>公司地址与企业渠道</h2>
-              {detailDossier?.addresses.map((a, i) => (
+              {detailAddresses.map((a, i) => (
                 <p key={i}>
                   {a.type} · {a.address} <Link url={a.sourceUrl} label="出处" />
                 </p>
               ))}
-              {detailContacts
+              {detailCompanyChannels
                 .filter((c) => c.kind !== "person" && !contactNeedsVerification(c))
                 .map((c, i) => (
                   <p key={i}>
-                    {c.name} / {c.role} · {c.channel}
+                    {certifiedOfficeMail.has(c.channel.trim()) ? "公司官方邮箱" : c.channel.includes("@") ? "企业或部门邮箱" : "企业或部门转接"} · {c.name} / {c.role} · {c.channel}
                     <br />
                     <small>
                       {c.status}
@@ -1177,7 +1473,7 @@ export default function Home() {
                         {item.checkedByExecutor
                           ? "执行器已下载正文"
                           : "执行器未取得正文"}
-                        {item.detail && <small> · {item.detail}</small>}
+                        {item.detail && <small> · {workbenchNote(item.detail)}</small>}
                       </p>
                     ),
                   )}
@@ -1196,7 +1492,7 @@ export default function Home() {
                         url={detail.dossier.unverifiedWebsite.url}
                         label={detail.dossier.unverifiedWebsite.url}
                       />{" "}
-                      {detail.dossier.unverifiedWebsite.reason}{" "}
+                      {workbenchNote(detail.dossier.unverifiedWebsite.reason, "网站归属待确认")}{" "}
                       <Link
                         url={detail.dossier.unverifiedWebsite.sourceUrl}
                         label="线索来源"
@@ -1251,6 +1547,57 @@ export default function Home() {
                   </ul>
                 </>
               )}
+              {detailFacilities.length > 0 && (
+                <section className="detail-field">
+                  <h3>厂站及生产状态</h3>
+                  <ul>
+                    {detailFacilities.map((facility: {
+                      id: string; site: string; status: "operating" | "closed" | "project" | "non_production" | "pending";
+                      process: string; capacity: string; date: string; sourceUrl: string;
+                    }) => (
+                      <li key={facility.id}>
+                        {[facility.site, { operating: "实际在营", closed: "停产", project: "项目阶段",
+                          non_production: "非生产", pending: "待核" }[facility.status], facility.process,
+                          facility.capacity, facility.date].filter(Boolean).join(" · ")}{" "}
+                        <Link url={facility.sourceUrl} label={facility.site + " · 生产状态出处"} />
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {detail.dossier.discoveryResult && (
+                <section className="detail-field">
+                  <h3>{detail.profile?.workflow === "customer-explore-pro" ? "厂址与法人证据" :
+                    detail.dossier.fieldAudit?.length ? "发现阶段出处" :
+                    detail.dossier.discoveryResult.status === "source-supported" ? "公开原文支持 · 未逐家复核" : "待核线索"}</h3>
+                  {detail.dossier.discoveryResult.evidence.map((source: {sourceUrl: string; basis: string; quote: string}, i: number) => (
+                    <p key={i}>{source.quote} · <Link url={source.sourceUrl} label={source.basis === "original" ? "发现原文" : "待核线索出处"} /></p>
+                  ))}
+                </section>
+              )}
+              <h2>本轮完整来源事实</h2>
+              <p>收录执行器核实的事实及有公开原文、归属清楚的来源披露。后者的证据级别与核实状态单独标注。</p>
+              {detailDisclosures.filter(item => ["registration", "ownership", "finance", "business", "size", "activity",
+                "project", "profileFact", "relatedOffice", "office", "address", "website", "brandWebsite"].includes(item.field)).map(item => (
+                <div className="evidence" key={JSON.stringify([item.field, item.value, item.date, item.eventDate, item.sourceUrl, item.quote])}>
+                  <span className="tag">{disclosureLabel(item)}</span>
+                  <p>{[item.date, item.name, item.purpose, item.value].filter(Boolean).join(" · ")}</p>
+                  <blockquote>{item.quote}</blockquote>
+                  {item.entityQuote && <blockquote>{item.entityQuote}</blockquote>}
+                  {item.contextQuote && <blockquote>{item.contextQuote}</blockquote>}
+                  <Link url={item.sourceUrl} label="披露原文" />
+                </div>
+              ))}
+              {detailDossier?.sourceFacts?.map(fact => (
+                <div className="evidence" key={JSON.stringify([fact.sourceUrl, fact.claim, fact.quote, fact.eventDate])}>
+                  <span className="tag">来源披露／未独立复核 · {fact.subject} · {fact.category}</span>
+                  <p>{fact.eventDate && fact.eventDate + " · "}{fact.claim}</p>
+                  <blockquote>{fact.quote}</blockquote>
+                  {fact.entityQuote && <blockquote>{fact.entityQuote}</blockquote>}
+                  {fact.contextQuote && <blockquote>{fact.contextQuote}</blockquote>}
+                  <Link url={fact.sourceUrl} label="原文出处" />
+                </div>
+              ))}
               <h2>事实、推断与来源</h2>
               {detail.dossier.facts.map((f: any, i: number) => (
                 <div className="evidence" key={i}>
@@ -1272,8 +1619,8 @@ export default function Home() {
                       <b>{item.field} · {item.status}</b>
                       {[item.first, item.second].map((round, i) => round && (
                         <p key={i}>
-                          {i === 0 ? "首轮" : "二轮"} · {round.outcome} · {round.detail}
-                          <br /><small>{round.attempts.join(" → ")}</small>
+                          {i === 0 ? "首轮" : "二轮"} · {round.outcome} · {workbenchNote(round.detail)}
+                          <br /><small>{round.attempts.map(attempt => workbenchNote(attempt)).join(" → ")}</small>
                         </p>
                       ))}
                     </div>
@@ -1285,8 +1632,8 @@ export default function Home() {
                   <b>
                     {g.category} · {g.status}
                   </b>
-                  <p>{g.detail}</p>
-                  <small>{g.attempts.join(" → ")}</small>
+                  <p>{workbenchNote(g.detail)}</p>
+                  <small>{g.attempts.map((attempt: string) => workbenchNote(attempt)).join(" → ")}</small>
                 </div>
               ))}
             </section>

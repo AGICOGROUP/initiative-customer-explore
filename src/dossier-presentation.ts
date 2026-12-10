@@ -166,6 +166,70 @@ export function dossierPeople(
   );
 }
 
+
+const keyRole = /董事|总裁|首席|创始人|厂长|总经理|副总|负责人|经理|主管|总监|\b(?:CEO|COO|CFO|director|diretor|directeur|directrice|diretora|administrador[a]?|president|président|presidente|chairman|manager|gerente|(?:co[- ]?)?g[ée]rant(?:e|s|es)?|board member|managing member|legal representative|owner|founder|head|responsable|responsável)\b/iu;
+const nonKeyRole = /助理|实习|前台|普通职员|技术员|操作员|\b(?:assistant|assistente|intern|trainee|receptionist|analyst|analista|technician|técnico|technicien|clerk|operator)\b/iu;
+
+const sharedKeyMailbox = /^(?:admin|achats?|procurement|purchasing|support|recrute|hr|finance|marketing|service)[._+0-9-]*@/iu;
+const contactValueKey = (value: string) => /^\+?[\d ().–-]{7,}$/u.test(value.trim())
+  ? value.replace(/\D/gu, "") : normalize(value);
+
+export function keyContactStatusLabel(d: Dossier) {
+  const selected = d.keyContacts;
+  if (!selected) return "";
+  const state: Record<typeof selected.specialist, string> = {
+    not_needed: "",
+    completed: "",
+    not_started: "专项待补查",
+    timed_out: "专项到时限，保留已核资料",
+    format_error: "专项回执格式或主体有误",
+    interrupted: "专项未完成",
+    policy_blocked: "专项受限，保留已核资料",
+    unverified_sources: "专项已返回，来源或主体未能核实",
+  };
+  const evidence = displayedKeyContacts(d).some(person => person.channels.length)
+    ? "已核实公开个人直联"
+    : selected.directStatus === "transfer" ? "有明确企业转接渠道，暂无本人直联"
+    : selected.directStatus === "not_publicly_found" ? "已核来源未见公开个人直联" : "";
+  return [evidence, state[selected.specialist]].filter(Boolean).join(" · ");
+}
+
+export function displayedKeyContacts(d: Dossier) {
+  const selection = d.keyContacts;
+  const candidates = selection
+    ? selection.status === "found" ? selection.people : []
+    : dossierPeople(d);
+  const officeChannels = new Set(d.contacts.filter(c => c.kind !== "person").map(c => contactValueKey(c.channel)));
+  const seen = new Set<string>();
+  const people = [];
+  for (const person of candidates) {
+    const name = normalize(person.name);
+    if (!name || seen.has(name) || !person.role.trim() || nonKeyRole.test(person.role) ||
+      historicalRole.test(person.role) ||
+      (selection ? !person.sourceUrl || !person.quote : !keyRole.test(person.role))) continue;
+    const channels = person.channels.filter(c =>
+      c.kind === "person" && normalize(c.name) === name && c.sourceUrl &&
+      isDirect(c) && !genericMailbox.test(c.channel.trim()) &&
+      !sharedKeyMailbox.test(c.channel.trim()) && !contactNeedsVerification(c) &&
+      !officeChannels.has(contactValueKey(c.channel)));
+    people.push({...person, channels});
+    seen.add(name);
+    if (people.length === 2) break;
+  }
+  return people;
+}
+
+export function displayedOtherWorkContacts(d: Dossier) {
+  const keys = new Set(displayedKeyContacts(d).flatMap(person =>
+    person.channels.map(channel => normalize(person.name) + "|" + contactValueKey(channel.channel))));
+  const offices = new Set(d.contacts.filter(c => c.kind !== "person").map(c => contactValueKey(c.channel)));
+  return dossierPeople(d).flatMap(person => person.channels.filter(c =>
+    isDirect(c) && c.sourceUrl && !contactNeedsVerification(c) && contactPriority(c) < 3 &&
+    !sharedKeyMailbox.test(c.channel.trim()) && !offices.has(contactValueKey(c.channel)) &&
+    !keys.has(normalize(person.name) + "|" + contactValueKey(c.channel)),
+  ).map(channel => ({ ...channel, name: person.name, role: person.role })));
+}
+
 export function contactPriority(
   c: Pick<Contact, "role" | "name" | "channel" | "kind">,
 ) {
@@ -198,11 +262,26 @@ export function profileTags(tags: string[]) {
 const notOperating = new RegExp(rules.notOperating, "iu");
 const projectClaim = new RegExp(rules.projectClaim, "iu");
 const activityClaim = new RegExp(
-  rules.projectClaim + "|" + rules.activityClaim,
+  rules.projectClaim + "|" + rules.activityClaim + "|" + rules.actualProduction,
   "iu",
 );
 const genericWord = new RegExp(rules.genericCompanyWord, "iu");
 const escapePattern = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const factoryQualityRecord = new RegExp(rules.factoryQualityRecord, "iu");
+const factoryRecordMonth = new RegExp(rules.factoryRecordMonth, "iu");
+const sourceHost = (source: string) => URL.canParse(source) ? new URL(source).hostname.replace(/^www\./u, "") : "";
+
+function documentedFactoryOutput(fact: Dossier["facts"][number], identityFacts: Dossier["facts"]) {
+  const code = factoryQualityRecord.exec(fact.quote)?.[1];
+  const host = sourceHost(fact.sourceUrl);
+  const month = factoryRecordMonth.exec(fact.quote);
+  if (!code || !host || !month) return false;
+  const number = rules.factoryRecordMonths.indexOf(normalize(month[1]).replace(/\p{M}/gu, "")) + 1;
+  if (!number || !fact.eventDate.startsWith(`${month[2]}-${String(number).padStart(2, "0")}`)) return false;
+  const facility = new RegExp(`\\b${code}\\s*[-–]\\s*F[ÁA]BRICA\\b`, "iu");
+  return identityFacts.some(identity => identity.kind === "fact" && identity.category === "主体与地点" &&
+    sourceHost(identity.sourceUrl) === host && facility.test(identity.quote));
+}
 
 export function recentOperatingFact(
   d: Pick<Dossier, "name" | "aliases" | "facts">,
@@ -251,7 +330,7 @@ export function recentOperatingFact(
         return false;
       return (
         (f.category === "相关业务活跃" &&
-          activityClaim.test(f.claim + " " + f.quote)) ||
+          (activityClaim.test(f.claim + " " + f.quote) || documentedFactoryOutput(f, d.facts))) ||
         (f.category === "项目与采购角色" &&
           names.length > 0 &&
           projectClaim.test(f.claim) &&
@@ -259,4 +338,42 @@ export function recentOperatingFact(
       );
     })
     .sort((a, b) => b.eventDate.localeCompare(a.eventDate))[0];
+}
+
+/** Publicly disclosed operations support display; independent scoring uses recentOperatingFact. */
+export function displayedOperatingFact(d: Dossier, today = new Date()) {
+  const actualProduction = new RegExp(rules.actualProduction, "iu");
+  const reported = (d.disclosures ?? []).flatMap((item): Dossier["facts"] =>
+    item.field === "activity" && actualProduction.test(item.quote) ? [{
+      kind: "fact", category: "相关业务活跃", claim: item.purpose || item.value,
+      quote: item.quote, eventDate: item.eventDate ?? item.date, sourceUrl: item.sourceUrl,
+    }] : []);
+  const independent = recentOperatingFact(d, today);
+  const publicReport = recentOperatingFact({ ...d, facts: reported }, today);
+  const activity = publicReport && (!independent || independent.eventDate < publicReport.eventDate)
+    ? { ...publicReport, disclosed: true }
+    : independent && { ...independent, disclosed: false };
+  const day = today.toISOString().slice(0, 10);
+  const cutoff = String(Number(day.slice(0, 4)) - 2) + day.slice(4);
+  const site = d.discoveryResult?.facilities?.filter(item => item.status === "operating" &&
+    item.verification && item.operatorQuote && item.sourceUrl &&
+    /^\d{4}(?:-\d{2}(?:-\d{2})?)?$/u.test(item.date) &&
+    (item.date + "-01-01").slice(0, 10) >= cutoff &&
+    (item.date + "-01-01").slice(0, 10) <= day)
+    .sort((a, b) => b.date.localeCompare(a.date))[0];
+  const challenged = d.discoveryResult?.facilities?.some(item => item.statusReason);
+  if (challenged && !site) return undefined;
+  return site && (challenged || !activity || site.date >= activity.eventDate)
+    ? { kind: "fact" as const, category: "相关业务活跃" as const, claim: site.site + "有实际生产或运营原文",
+        quote: site.quote, sourceUrl: site.sourceUrl, eventDate: site.date, disclosed: false }
+    : activity;
+}
+
+export function qualifiedContactFindings(d: Dossier) {
+  return (d.fieldAudit ?? []).flatMap(item => {
+    if (item.status !== "已查未找到" || item.field === "地址") return [];
+    const review = [item.second, item.first].find(round =>
+      round?.outcome === "已查未找到" && round.detail.trim() && round.attempts.length > 0);
+    return review ? [{ field: item.field, detail: review.detail, attempts: review.attempts }] : [];
+  });
 }

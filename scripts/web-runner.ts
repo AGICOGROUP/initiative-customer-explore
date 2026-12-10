@@ -1,3 +1,4 @@
+import { runnerEventCursor, runnerEventsAfter } from "../src/runner-events";
 import "dotenv/config";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,8 +7,9 @@ import { createServer } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { migrate, openDB } from "../src/db";
+import { lockWorkbenchCore } from "../src/workbench-core-lock";
 import { inputSchema, type ResearchInput } from "../src/domain";
 import { remoteResult } from "../src/remote-runs";
 import { Store } from "../src/store";
@@ -36,6 +38,7 @@ if (site.protocol !== "https:" && !(site.protocol === "http:" && sameMachine))
 if (site.username || site.password) throw Error("请使用独立的执行器凭据");
 const dataDir = resolve(process.env.AGICO_RUNNER_DIR || "data/web-runner");
 const dbPath = resolve(process.env.AGICO_CORE_DB || "data/core-library");
+const coreLockPort = Number(process.env.AGICO_WORKBENCH_CORE_LOCK_PORT || 0);
 const once = process.argv.includes("--once");
 const stop = new AbortController();
 let recovery = process.env.AGICO_RUNNER_RECOVERY || "";
@@ -129,26 +132,23 @@ async function runTask(owner: string, task: Claim) {
     await mkdir(folder, { recursive: true });
     const local = await store.run(id);
     if (
-      Object.entries(input).some(([key, value]) => local.input[key] !== value)
+      !isDeepStrictEqual(inputSchema.parse(local.input), input)
     )
       throw Error("本地任务条件与网站记录不一致");
     console.log(`[${id}] 已领取 · ${input.country} · ${input.type}`);
 
-    const state = { seq: task.last_seq, error: undefined as unknown };
+    const state = { seq: task.last_seq, cursor: undefined as string | undefined, error: undefined as unknown };
     let pumping: Promise<void> | undefined;
     let stopPump = false;
     function sync() {
       if (pumping || stopPump) return pumping;
       pumping = (async () => {
         try {
-          const events = (await store.events(id)) as {
-            kind: string;
-            message: string;
-            payload: unknown;
-          }[];
+          state.cursor ??= await runnerEventCursor(db,id,state.seq);
+          const events = await runnerEventsAfter(db,id,state.cursor);
           reportProgress({
             taskId: id,
-            marker: `${events.length}:${state.seq}`,
+            marker: `${state.seq + events.length}:${state.seq}`,
           });
           const { task: current } = await claim(owner);
           if (current?.id !== id || current.attempt !== task.attempt)
@@ -158,7 +158,7 @@ async function runTask(owner: string, task: Claim) {
               "UPDATE runs SET cancel_requested=true WHERE id=$1",
               [id],
             );
-          for (const event of events.slice(state.seq)) {
+          for (const event of events) {
             const serialized = JSON.stringify(event.payload ?? null);
             const payload =
               Buffer.byteLength(serialized) > 80_000
@@ -173,6 +173,7 @@ async function runTask(owner: string, task: Claim) {
               payload,
             });
             state.seq++;
+            state.cursor = event.id;
           }
           state.error = undefined;
         } catch (e) {
@@ -266,7 +267,8 @@ async function runTask(owner: string, task: Claim) {
           )).rows;
           await writeFile(
             snapshot,
-            JSON.stringify({ run: { id, input: run.input, updated_at: run.updated_at }, cards, events, deliverySnapshot: true }),
+            JSON.stringify({ run: { id, input: run.input, updated_at: run.updated_at },
+              cards, events, deliverySnapshot: true, coverageSummary: run.summary.split("覆盖：")[0]?.slice(0, 1600) }),
             "utf8",
           );
           await promisify(execFile)(
@@ -341,7 +343,12 @@ try {
       if (task) {
         reportProgress({ taskId: task.id, marker: "已领取" });
         try {
-          await runTask(owner, task);
+          const release = coreLockPort ? await lockWorkbenchCore(coreLockPort) : undefined;
+          try {
+            await runTask(owner, task);
+          } finally {
+            await release?.();
+          }
         } finally {
           reportProgress(null);
         }

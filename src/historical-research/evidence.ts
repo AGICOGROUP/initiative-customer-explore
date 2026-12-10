@@ -1,3 +1,4 @@
+import { sourceRecordSupports } from "../disclosures";
 import { protectResearchText, protectResearchValue } from "../research-privacy";
 import { lookup } from "node:dns/promises";
 import { isIP, type TcpNetConnectOpts } from "node:net";
@@ -36,6 +37,8 @@ export type PublicPage = {
   footerText?: string;
   contactText?: string;
   contactRecords?: string[];
+  operatorContact?: {operator:string;quote:string;phones:string[]};
+  labelledStaff?: {name:string;role:string;quote:string;phones:string[];emails:string[]}[];
   personCards?: {
     name: string;
     role: string;
@@ -429,6 +432,48 @@ export function parsePublicHtml(
     links: anchors.map((_, element) => $(element).attr("href") || "").get(),
   };
   if (!namedChannels) return page;
+  const legalForm = /\b(?:gmbh|ltd\.?|limited|inc\.?|llc|sarl|sas|s\.a\.?|ag|kg|ltda\.?|plc|s\.p\.a\.?)\s*$/iu;
+  const heading = $("h2,h3").filter((_,element)=>/^(?:kontakt|contact|contact us)$/iu.test($(element).text().trim()));
+  const owners = heading.toArray().flatMap(element=>{
+    const intro = $(element).next("p,address");
+    const quote = intro.text().trim();
+    const operator = quote.split("\n")[0]?.trim();
+    const ambiguous = quote.split("\n").slice(1).some(line=>legalForm.test(line.trim()));
+    const publicBlock = $(element).nextUntil("h2,h3").filter("p,address").toArray()
+      .flatMap(node=>$(node).text().split("\n"));
+    const phones = publicBlock.flatMap(line=>/^(?:telefon|telephone|phone|t[eé]l\.?|tel\.?)\s*:\s*(\+?[\d .()–-]{7,30})$/iu.exec(line.trim())?.slice(1) ?? []);
+    return operator && legalForm.test(operator) && !ambiguous ? [{operator,quote,phones}] : [];
+  });
+  if (new Set(owners.map(owner=>fold(owner.operator))).size===1) page.operatorContact=owners[0];
+  page.labelledStaff = $("h2,h3").filter((_,element)=>
+    /^(?:ihre ansprechpartner|ansprechpartner|your contacts?|contact persons?|vos interlocuteurs)$/iu.test($(element).text().trim()))
+    .toArray().flatMap(element=>$(element).nextUntil("h2,h3").filter("p,address").toArray().flatMap(block=>{
+      const row=$(block);
+      const lines=row.text().split("\n").map(line=>line.trim()).filter(Boolean);
+      const [name,role] = lines;
+      if (row.find("strong,b").length!==1 || row.find("strong,b").text().trim()!==name ||
+          !/^\p{L}[\p{L}\p{M}'’.-]+(?:\s+\p{L}[\p{L}\p{M}'’.-]+){1,4}$/u.test(name??"") ||
+          !role || role.length>150 || /^(?:telefon|telephone|phone|email|fax)\b/iu.test(role)) return [];
+      const phones=lines.slice(2).flatMap(line=>{
+        const value=/^(?:telefon|telephone|phone|t[eé]l\.?|tel\.?)\s*:\s*(\+?[\d .()–-]{7,30})$/iu.exec(line)?.[1];
+        return value ? [value] : [];
+      });
+      const emails=lines.slice(2).flatMap(line=>{
+        const email=/^(?:(?:e-?mail)\s*:\s*)?([\p{L}\p{N}._%+-]+@[\p{L}\p{N}.-]+\.[a-z]{2,})$/iu.exec(line)?.[1];
+        return email && row.find("a[href]").toArray().some(a=>$(a).attr("href")?.split("?")[0].toLowerCase()==="mailto:"+email.toLowerCase()) ? [email] : [];
+      });
+      return [{name,role,quote:lines.join("\n"),phones,emails}];
+    })).slice(0,60);
+  for (const element of $(".person,[itemtype$='/Person']").slice(0,60)) {
+    const card=$(element);
+    const label=card.find(".person__name,[itemprop='name']").first().text().trim();
+    const [name,role,...extra]=label.split(",").map(value=>value.trim());
+    if (extra.length || !name || !role || role.length>120 ||
+        !/^\p{L}[\p{L}\p{M}'’.-]+(?:\s+\p{L}[\p{L}\p{M}'’.-]+){1,4}$/u.test(name)) continue;
+    const contact=card.find(".person__role,[itemprop='telephone']").first().text().trim();
+    const phone=/^(?:telefon|telephone|phone|t[eé]l\.?)\s*:\s*(\+?[\d .()–-]{7,30})$/iu.exec(contact)?.[1];
+    page.labelledStaff.push({name,role,quote:[label,contact].filter(Boolean).join("\n"),phones:phone?[phone]:[],emails:[]});
+  }
   page.personCards = $(' [role="dialog"][aria-label]')
     .map((_, element) => {
       const card = $(element);
@@ -732,7 +777,10 @@ export function applyEvidence(
     if (fact.kind === "inference") return true;
     const page = pages.get(fact.sourceUrl);
     const quote = norm(fact.quote);
-    if (page && quote && norm(page.text).includes(quote)) return true;
+    const issuer = fact.entityQuote;
+    if (page && quote && (issuer ? [d.name, ...d.aliases].some(subject => sourceRecordSupports(
+      page, fact.sourceUrl, subject, fact.quote, issuer, fact.contextQuote ?? "", fact.recordKey))
+      : norm(page.text).includes(quote))) return true;
     gap(fact.category, `摘录未通过正文核对：${fact.claim}`, fact.sourceUrl);
     return false;
   });
@@ -1394,7 +1442,7 @@ export async function verifyEvidence(
   signal: AbortSignal,
   assessmentQuotes: string[],
   readPage: typeof readPublic = readPublic,
-  review?: { pages: Map<string, PublicPage>; urls?: string[] },
+  review?: { pages: Map<string, PublicPage>; urls?: string[]; priorityUrls?: string[] },
 ) {
   const facts = d.facts.filter((fact) => fact.kind === "fact");
   const scoreQuotes = new Set(assessmentQuotes.map(norm));
@@ -1431,7 +1479,9 @@ export async function verifyEvidence(
       .map((f) => f.sourceUrl),
     ...urls.filter((url) => corporateSource(d.website, url)),
   ]);
-  urls.sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)));
+  const early = new Set(review?.priorityUrls ?? []);
+  for (const url of early) priority.add(url);
+  urls.sort((a, b) => Number(early.has(b))-Number(early.has(a)) || Number(priority.has(b)) - Number(priority.has(a)));
   const fetch = async (url: string) => {
     const read = () =>
       readPage(url, signal, !!review || namedContactUrls.has(url));

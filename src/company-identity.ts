@@ -17,6 +17,11 @@ const cite = (text: string, name: string) => {
 export const hostname = (value: string) => URL.canParse(value) ? new URL(value).hostname.replace(/^www\./iu, "") : "";
 
 export function registration(d: Dossier) {
+  const discoveryRegistration = d.discoveryResult?.registrationKey;
+  if (discoveryRegistration) {
+    const cnpj = /^cnpj:(\d{8})(?:\d{6})?$/u.exec(discoveryRegistration);
+    return cnpj ? "cnpj:" + cnpj[1] : "discovery:" + discoveryRegistration;
+  }
   const sources = d.facts.filter(f => f.kind === "fact" && f.category === "主体与地点" && f.sourceUrl &&
     cite(f.quote, d.name) && /cnpj|cin(?:\s+no)?|company registration|registro (?:mercantil|fiscal)|税号|注册号/iu.test(f.quote));
   const candidates = new Set<string>();
@@ -32,7 +37,7 @@ export function registration(d: Dossier) {
 
 export function sameEntity(a: Dossier, b: Dossier) {
   const first = registration(a), second = registration(b);
-  if (first && second) return first === second;
+  if (first && second && first.startsWith("discovery:") === second.startsWith("discovery:")) return first === second;
   const left = legalName(a.name), right = legalName(b.name);
   if (left.length < 4 || right.length < 4) return false;
   const address = a.addresses.some(x => b.addresses.some(y =>
@@ -63,6 +68,15 @@ export function uniqueEligibleDossiers(dossiers: Dossier[]) {
   return result;
 }
 
+export function countTargetDossiers(dossiers: Dossier[]) {
+  return uniqueEligibleDossiers(dossiers.filter(d => d.discoveryResult?.status !== "pending")).length;
+}
+
+export function countConfirmedTargetDossiers(dossiers: Dossier[], requireTwoRounds: boolean) {
+  return countTargetDossiers(dossiers.filter(d =>
+    d.match === "matched" && (!requireTwoRounds || d.researchStatus === "两轮完成")));
+}
+
 export function mergeDossiers(a: Dossier, b: Dossier): Dossier {
   const rank = (d: Dossier) => ({matched: 2, pending: 1, excluded: 0}[d.match] * 100 +
     Number(d.depth === "complete") * 10 + Math.min(9, d.facts.filter(f => f.kind === "fact").length));
@@ -73,10 +87,12 @@ export function mergeDossiers(a: Dossier, b: Dossier): Dossier {
   const contacts = merge([...(better.contacts.filter(c => !contactNeedsVerification(c))), ...other.contacts.filter(c => !contactNeedsVerification(c))],
     [...better.contacts, ...other.contacts], contactKey);
   const addressKey = (p: Dossier["addresses"][number]) => normalized(p.address);
-  const facts = merge(better.facts, other.facts, f => [f.kind, f.category, f.sourceUrl, f.quote].join("|"));
+  const facts = merge(better.facts, other.facts, f => [f.kind, f.category, f.sourceUrl, f.quote, f.eventDate].join("|"));
   const people = merge(better.people, other.people, p => [normalized(p.name), p.role, p.sourceUrl].join("|"));
   const disclosures = merge(better.disclosures, other.disclosures, item =>
-    [item.field, normalized(item.name), normalized(item.value), item.sourceUrl].join("|"));
+    [item.field, normalized(item.name), normalized(item.value), item.sourceUrl,
+      ...(["registration", "ownership", "finance", "relatedOffice", "profileFact", "size", "activity", "project"].includes(item.field)
+        ? [item.date, normalized(item.purpose)] : [])].join("|"));
   const website = better.website || other.website;
   const websites = merge(better.otherWebsites, other.otherWebsites, s => s.url);
   for (const d of [better, other])
@@ -92,6 +108,16 @@ export function mergeDossiers(a: Dossier, b: Dossier): Dossier {
     otherWebsites: websites,
     unverifiedWebsite: website || disclosures.some(x => ["website", "brandWebsite"].includes(x.field)) ? undefined : better.unverifiedWebsite ?? other.unverifiedWebsite,
     addresses: merge(better.addresses, other.addresses, addressKey), people, contacts, facts, disclosures,
+    sourceFacts: merge(better.sourceFacts, other.sourceFacts, f => [f.sourceUrl, f.quote, f.claim, f.eventDate].join("|")),
+    discoveryResult: better.discoveryResult?.facilities || other.discoveryResult?.facilities ? {
+      ...(better.discoveryResult ?? other.discoveryResult!),
+      evidence: merge(better.discoveryResult?.evidence, other.discoveryResult?.evidence, item => JSON.stringify(item)),
+      relationships: merge(better.discoveryResult?.relationships, other.discoveryResult?.relationships, item => JSON.stringify(item)),
+      facilities: merge(better.discoveryResult?.facilities, other.discoveryResult?.facilities, item => item.id),
+      registrationKey: better.discoveryResult?.registrationKey ?? other.discoveryResult?.registrationKey,
+    } : better.discoveryResult ?? other.discoveryResult,
+    keyContacts: better.keyContacts?.status === "found" ? better.keyContacts :
+      other.keyContacts?.status === "found" ? other.keyContacts : better.keyContacts ?? other.keyContacts,
     business: useful(better.business, other.business),
     size: useful(better.size, other.size),
     activity: useful(better.activity, other.activity),

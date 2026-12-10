@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/key-role-explore/output/1.0.0",
+  "title": "KeyRoleExploreOutput",
+  "type": "array",
+  "items": { "$ref": "#/$defs/company" },
+  "$defs": {
+    "company": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_index", "company_name", "country", "status", "entity_type",
+                   "website", "address", "rating", "contacts", "company_profile", "gaps", "sources"],
+      "properties": {
+        "input_index": { "type": "integer", "minimum": 0 },
+        "company_name": { "type": "string", "minLength": 2 },
+        "legal_name": { "type": ["string", "null"] },
+        "name_variants": { "type": "array", "items": { "type": "string" } },
+        "country": { "type": "string", "pattern": "^[A-Z]{2}$" },
+        "status": { "type": "string", "enum": ["operating", "project", "historical", "unknown"] },
+        "entity_type": { "type": "string", "enum": ["SA", "SARL", "SARL_AU", "SAS", "SNC", "GIE", "unknown"] },
+        "group": { "type": ["string", "null"] },
+        "registration": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "rc": { "type": ["string", "null"] },
+            "rc_court": { "type": ["string", "null"] },
+            "ice": { "type": ["string", "null"], "pattern": "^\\d{15}$" },
+            "if": { "type": ["string", "null"] },
+            "capital_mad": { "type": ["number", "null"] },
+            "incorporated_at": { "type": ["string", "null"], "format": "date" }
+          }
+        },
+        "website": { "type": ["string", "null"] },
+        "address": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["full", "country"],
+          "properties": {
+            "full": { "type": "string" },
+            "city": { "type": ["string", "null"] },
+            "region": { "type": ["string", "null"] },
+            "postal_code": { "type": ["string", "null"] },
+            "country": { "type": "string", "pattern": "^[A-Z]{2}$" }
+          }
+        },
+        "company_email": { "type": ["string", "null"] },
+        "switchboard": { "type": ["string", "null"] },
+        "plant_sites": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["site_name"],
+            "properties": {
+              "site_name": { "type": "string" },
+              "address": { "type": ["string", "null"] },
+              "capacity_tpy": { "type": ["number", "null"] },
+              "status": { "type": "string", "enum": ["operating", "project", "historical", "unknown"] }
+            }
+          }
+        },
+        "rating": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["grade", "total", "breakdown"],
+          "properties": {
+            "grade": { "type": "string", "enum": ["AA", "A1", "A2", "B1", "B2", "C1"] },
+            "total": { "type": "number", "minimum": 0, "maximum": 100 },
+            "breakdown": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["scale", "age", "disclosure", "evidence"],
+              "properties": {
+                "scale": { "type": "number", "minimum": 0, "maximum": 25 },
+                "age": { "type": "number", "minimum": 0, "maximum": 25 },
+                "disclosure": { "type": "number", "minimum": 0, "maximum": 25 },
+                "evidence": { "type": "number", "minimum": 0, "maximum": 25 }
+              }
+            },
+            "rationale": { "type": "string" }
+          }
+        },
+        "contacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rank", "name", "title_raw", "role_normalized", "phone", "email",
+                         "contact_method_kind", "verified", "confidence", "source_url"],
+            "properties": {
+              "rank": { "type": "integer", "minimum": 1 },
+              "name": { "type": "string", "minLength": 2 },
+              "title_raw": { "type": "string" },
+              "title_zh": { "type": ["string", "null"] },
+              "role_normalized": {
+                "type": "string",
+                "enum": ["procurement_director", "procurement_staff", "plant_manager", "ceo",
+                         "industrial_director", "logistics_director", "commercial_director",
+                         "cfo", "legal_representative", "board_member", "other"]
+              },
+              "department": { "type": "string", "enum": ["management", "procurement", "industrial", "logistics", "commercial", "finance", "legal", "other"] },
+              "phone": { "type": ["string", "null"], "pattern": "^\\+\\d{9,15}$" },
+              "email": { "type": ["string", "null"], "pattern": "^[^\\s@*]+@[^\\s@*]+\\.[A-Za-z]{2,}$" },
+              "contact_method_kind": { "type": "string", "enum": ["direct", "role", "routing", "generic"] },
+              "routing_instruction": { "type": ["string", "null"] },
+              "verified": { "type": "boolean" },
+              "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+              "source_url": { "type": "string", "format": "uri" }
+            }
+          }
+        },
+        "company_profile": { "type": "string", "minLength": 20, "maxLength": 600 },
+        "key_facts": { "type": "object" },
+        "risks": { "type": "array", "items": { "type": "string" } },
+        "gaps": { "type": "array", "items": { "type": "string" } },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field", "values", "resolution"],
+            "properties": {
+              "field": { "type": "string" },
+              "values": { "type": "array", "items": { "type": "string" } },
+              "resolution": { "type": "string", "enum": ["pending", "resolved"] }
+            }
+          }
+        },
+        "sources": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      }
+    }
+  }
+}

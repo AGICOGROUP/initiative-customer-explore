@@ -1,0 +1,80 @@
+[
+  {
+    "name": "Holcim Maroc",
+    "aliases": ["LafargeHolcim Maroc"],
+    "source": "https://www.holcim.ma/investisseurs",
+    "basis": "公司投资者页与 AMMC 2025 财报的新旧名称对应。Lafarge Ciments Sahara 单列。"
+  },
+  {
+    "name": "Ciments du Maroc",
+    "aliases": [],
+    "source": "https://www.cimentsdumaroc.com/fr/nos-implantations",
+    "basis": "集团站点页列本公司厂址。Indusaha 与 Asment de Témara 分别为独立经营主体。"
+  },
+  {
+    "name": "Ciments de l’Atlas",
+    "aliases": ["CIMAT", "Ciments de l’Atlas (CIMAT)"],
+    "source": "https://apc.ma/le-secteur-cimentier-integre/",
+    "basis": "协会列 CIMAT，参考表将其与 Ciments de l’Atlas 归为同一运营商。"
+  },
+  {
+    "name": "Asment de Témara",
+    "aliases": ["Asment Témara"],
+    "source": "https://www.cimentsdumaroc.com/fr/notre-groupe",
+    "basis": "集团正式页面使用 Asment Témara，并明确为独立子公司。"
+  },
+  {
+    "name": "Novacim",
+    "aliases": [],
+    "source": "https://www.novacim.com/actualites/novacim-rejoint-lapc-renforcant-la-capacite-de-production-nationale/",
+    "basis": "公司公开披露 Oulad Ghanem 厂。"
+  },
+  {
+    "name": "Indusaha",
+    "aliases": [],
+    "source": "https://www.cimentsdumaroc.com/fr/notre-groupe",
+    "basis": "集团正式列示，参考认证表两个厂址归同一经营主体。CIMSUD 不作现任主体别名。"
+  },
+  {
+    "name": "Lafarge Ciments Sahara",
+    "aliases": ["Lafarge Ciment Sahara"],
+    "source": "https://www.ammc.ma/sites/default/files/LafargeHolcim_Maroc_2025.pdf#page=1",
+    "basis": "AMMC 财报上市母公司和独立粉磨子公司分别列出。旧交付的单复数写法按已标注的同主体对应。"
+  },
+  {
+    "name": "Cemos Ciment",
+    "aliases": [],
+    "source": "https://conseil-concurrence.ma/wp-content/uploads/2026/02/Avis-du-Conseil-de-la-concurrence-A325-relatif-au-fonctionnement-concurrentiel-du-marche-des-materiaux-de-construction-cas-du-marche-du-ciment-FR.pdf#page=39",
+    "basis": "竞争委员会报告和 Tah 认证厂址。"
+  },
+  {
+    "name": "Dakhla Aménagement",
+    "aliases": [],
+    "source": "https://conseil-concurrence.ma/wp-content/uploads/2026/02/Avis-du-Conseil-de-la-concurrence-A325-relatif-au-fonctionnement-concurrentiel-du-marche-des-materiaux-de-construction-cas-du-marche-du-ciment-FR.pdf#page=39",
+    "basis": "竞争委员会列为独立粉磨公司。其他市政或近名主体不归并。"
+  },
+  {
+    "name": "Centrale Gypse",
+    "aliases": [],
+    "source": "https://conseil-concurrence.ma/wp-content/uploads/2026/02/Avis-du-Conseil-de-la-concurrence-A325-relatif-au-fonctionnement-concurrentiel-du-marche-des-materiaux-de-construction-cas-du-marche-du-ciment-FR.pdf#page=39",
+    "basis": "竞争委员会报告与水泥产品认证。"
+  },
+  {
+    "name": "MYHER CEMENT",
+    "aliases": [],
+    "source": "https://www.imanor.gov.ma/liste-des-titulaires-de-la-marque-nm/",
+    "basis": "IMANOR 产品认证，与同片区其他运营主体分别列证。"
+  },
+  {
+    "name": "JANOUB CIMENTERIE",
+    "aliases": [],
+    "source": "https://janoubcimenterie.com/",
+    "basis": "官网列厂址、水泥产品及证书号。"
+  },
+  {
+    "name": "CIMENT SAHEL",
+    "aliases": ["CIMENTS SAHEL"],
+    "source": "https://cesi.ma/project.html",
+    "basis": "承建方与 IMANOR 单证均用单数。参考表记录 IMANOR 总表的复数写法指同一厂。"
+  }
+]

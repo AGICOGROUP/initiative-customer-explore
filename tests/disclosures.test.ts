@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { admitDisclosures, disclosedDossier } from "../src/disclosures";
+import { admitDisclosures, disclosedDossier, receiptDisclosures } from "../src/disclosures";
+import { mergeContactFollowup as historicalFollowup, auditContactFields as historicalAudit } from "../src/historical-research/contact-followup";
 import { auditContactFields, mergeContactFollowup } from "../src/contact-followup";
 import { customerGrade } from "../src/customer-grade";
-import { dossierPeople } from "../src/dossier-presentation";
+import { contactPriority, displayedOperatingFact, dossierPeople, recentOperatingFact } from "../src/dossier-presentation";
 import { enterpriseRating } from "../src/enterprise-rating";
 import { retainResearchLeads } from "../src/worker";
 import { researchProgress } from "../src/research-progress";
@@ -19,6 +20,48 @@ const fixture = () => prepareDossier({
 });
 const proposal = (field: Disclosure["field"], value: string, quote: string, extra: Partial<Disclosure> = {}): Disclosure =>
   ({ field, value, quote, subject, name: "", purpose: "", date: "", sourceUrl: source, originalRead: true, ...extra });
+
+test("separates dated operations, project developments and recruitment in source-backed report receipts", () => {
+  const fact = (quote: string, date: string) => ({
+    kind: "fact", claim: quote, quote, category: "相关业务活跃", eventDate: date, sourceUrl: source,
+  });
+  const hiring = `Usine ${subject} · Envoyez votre CV à : jobs@caldera.example`;
+  const first = researchDossierSchema.parse({
+    ...fixture(), people: [], websiteEvidence: { sourceUrl: "", quote: "" }, opportunityBasis: null,
+    assessmentQuotes: [], sourceReads: [{ url: source, outcome: "read", detail: "发行人报告正文" }],
+    disclosures: [proposal("office", "jobs@caldera.example", hiring)],
+    facts: [
+      fact(`During October 2025, ${subject} produced its first clinker at the factory.`, "2025-10"),
+      fact(`${subject} began work on a second grinding plant with foundation works completed.`, "2026-06-03"),
+      fact(`Sales of cement from ${subject} are expected to reach 90,000 tonnes.`, "2026-06-01"),
+      fact("Unrelated Cement produced its first clinker in July.", "2026-07"),
+    ],
+  });
+  const d = fixture();
+  const disclosures = receiptDisclosures(d, first, new Map());
+  admitDisclosures(d, [...(first.disclosures ?? []), ...disclosures], new Map());
+  assert.deepEqual(disclosures.map(item => [item.field, item.date, item.eventDate]),
+    [["activity", "", "2025-10"], ["project", "", "2026-06-03"], ["profileFact", "", "2026-06-01"]]);
+  assert.match(disclosures[2].quote, /expected to reach/u);
+  assert.ok(!disclosures.some(item=>item.quote.includes("Unrelated Cement")));
+  const now = new Date("2026-12-04");
+  assert.equal(recentOperatingFact(d, now), undefined);
+  assert.deepEqual([displayedOperatingFact(d, now)?.eventDate, displayedOperatingFact(d, now)?.disclosed], ["2025-10", true]);
+  assert.equal(contactPriority(disclosedDossier(d).contacts[0]), 3);
+  assert.deepEqual(dossierPeople(disclosedDossier(d)), []);
+  assert.deepEqual(receiptDisclosures(fixture(), { ...first, sourceReads: [] }, new Map()), []);
+});
+
+test("keeps a registered office from an independently read, company-bound register field", () => {
+  const address="Pinnacle House, Caldera Quarry, Derby, England, DE73 8AP";
+  const label="Registered office address";
+  const proposed=proposal("address",address,address,{purpose:"注册地址",entityQuote:subject,contextQuote:label});
+  const page={url:source,title:subject,text:[subject,label,address].join("\n"),links:[]};
+  assert.equal(admitDisclosures(fixture(),[proposed],new Map([[source,page]])).disclosures?.[0]?.value,address);
+  assert.deepEqual(admitDisclosures(fixture(),[{...proposed,purpose:"实际厂址"}],new Map([[source,page]])).disclosures,[]);
+  assert.deepEqual(admitDisclosures(fixture(),[proposed],new Map()).disclosures,[]);
+  assert.deepEqual(admitDisclosures(fixture(),[proposed],new Map([[source,{...page,text:page.text.replace(label,"Delivery point")}]])).disclosures,[]);
+});
 
 test("source-disclosed values survive a failed independent read and round-two omission, with no shared or private contact", () => {
   const addr = proposal("address", "Avenida das Oficinas 42", subject + " · Sede: Avenida das Oficinas 42");
@@ -88,6 +131,47 @@ test("company grade follows sourced scale and related business independently of 
   assert.equal(enterpriseRating(conflict).grade, "C1");
   assert.equal(enterpriseRating({ ...fixture(), facts: [business] }).grade, "C1");
   assert.equal(enterpriseRating(fixture()).grade, "C1");
+});
+
+test("production follow-up keeps original read receipts for factual business, size and an office email", () => {
+  const d = fixture();
+  const earlier = "https://caldera.example/about";
+  const first = researchDossierSchema.parse({ ...d, people: [], assessmentQuotes: [], opportunityBasis: null,
+    website: "https://caldera.example/", websiteEvidence: { sourceUrl: earlier, quote: `${subject} · CNPJ 01.234.567/0001-00` },
+    sourceReads: [{ url: earlier, outcome: "read", detail: "原文" }] });
+  const evidence = (category: Dossier["facts"][number]["category"], quote: string) =>
+    ({ category, quote, kind: "fact", claim: quote, sourceUrl: source, eventDate: "" });
+  const addressed = "vendas@caldera.example";
+  const followup = contactFollowupSchema.parse({ addresses: [], people: [], website: "", websiteEvidence: { sourceUrl: "", quote: "" },
+    contacts: [{ kind: "general", name: "", role: "Vendas", channel: addressed, sourceUrl: source, status: "公开商务" }],
+    facts: [evidence("联系渠道", `${subject} · Vendas: ${addressed}`),
+      evidence("业务与设备场景", `${subject} fabrica cimento`),
+      evidence("体量与设施", `${subject} opera 2 unidades industriais`)],
+    reviews: [{ url: source, outcome: "read", detail: "原文" }], reassessment: null });
+  const combined = historicalFollowup(first, d, followup);
+  assert.deepEqual(combined.sourceReads?.map(r => r.url), [earlier, source]);
+  assert.equal(combined.websiteReceipts?.[0]?.sourceUrl, earlier);
+  admitDisclosures(d, receiptDisclosures(d, combined, new Map()), new Map());
+  d.enterpriseRating = enterpriseRating(d);
+  assert.equal(customerGrade({ ...d, discoveryResult: { status: "source-supported", evidence: [] } }), "B");
+  assert.equal(historicalAudit(d).find(f => f.field === "企业邮箱")?.status, "来源已披露");
+  assert.equal(disclosedDossier(d).contacts[0]?.channel, addressed);
+});
+
+test("a conflicting street number leaves source-supported French corporate website and commercial desk available", () => {
+  const d = fixture();
+  const root = "https://caldera.example/";
+  const town = proposal("address", "Route Commune de Tah", subject + " / Siège social : Route Commune de Tah");
+  const site = proposal("website", root, subject + " · RC 233893");
+  const sales = proposal("office", "+212 528 98 04 37", subject + " · Téléphone du service commercial : +212 528 98 04 37",
+    { purpose: "Service commercial" });
+  d.gaps.push({ category: "主体与地点", status: "信息冲突", detail: "厂站和城镇一致，具体道路编号待核。", attempts: [] });
+  admitDisclosures(d, [town, site, sales], new Map());
+  const display = disclosedDossier(d);
+  assert.equal(display.website, root);
+  assert.equal(display.addresses.length, 0);
+  assert.equal(display.contacts[0].role, "Service commercial");
+  assert.equal(display.contacts[0].kind, "department");
 });
 
 test("first and second receipts normalize source-only brand, role and distinct channels while shared office stays separate", () => {

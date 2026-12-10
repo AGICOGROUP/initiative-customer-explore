@@ -1,0 +1,415 @@
+{
+  "run": {
+    "id": "fixture-key-contact-display",
+    "input": {
+      "country": "测试市场",
+      "target": 6
+    }
+  },
+  "cards": [
+    {
+      "id": "key-fixture-0",
+      "dossier": {
+        "name": "A 双联系人乱序",
+        "country": "测试市场",
+        "city": "",
+        "aliases": [],
+        "website": "",
+        "addresses": [],
+        "facts": [],
+        "contacts": [
+          {
+            "name": "Support",
+            "role": "前台",
+            "channel": "weird-shared@example.test",
+            "kind": "general",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          },
+          {
+            "name": "Support",
+            "role": "前台",
+            "channel": "+212 555 019 999",
+            "kind": "general",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          }
+        ],
+        "match": "matched",
+        "depth": "incomplete",
+        "keyContacts": {
+          "status": "found",
+          "specialist": "completed",
+          "people": [
+            {
+              "name": "Lin Chen",
+              "role": "Director",
+              "sourceUrl": "https://example.test/team",
+              "quote": "Lin Chen — Director",
+              "reason": "Role documented by employer",
+              "channels": [
+                {
+                  "name": "Lin Chen",
+                  "role": "Director",
+                  "channel": "+212 555 010 222",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Lin Chen",
+                  "role": "Director",
+                  "channel": "lin@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                }
+              ]
+            },
+            {
+              "name": "Ada Li",
+              "role": "Plant Manager",
+              "sourceUrl": "https://example.test/team",
+              "quote": "Ada Li — Plant Manager",
+              "reason": "Role documented by employer",
+              "channels": [
+                {
+                  "name": "Lin Chen",
+                  "role": "Director",
+                  "channel": "lin@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "+212 555 010 111",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "ada@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "weird-shared@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "operations@example.test",
+                  "kind": "department",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "unverified@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "归属待核"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "procurement@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "+212 (555) 019-999",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "key-fixture-1",
+      "dossier": {
+        "name": "B 仅一位",
+        "country": "测试市场",
+        "city": "",
+        "aliases": [],
+        "website": "",
+        "addresses": [],
+        "facts": [],
+        "contacts": [
+          {
+            "name": "Support",
+            "role": "前台",
+            "channel": "weird-shared@example.test",
+            "kind": "general",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          },
+          {
+            "name": "Support",
+            "role": "前台",
+            "channel": "+212 555 019 999",
+            "kind": "general",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          }
+        ],
+        "match": "matched",
+        "depth": "incomplete",
+        "keyContacts": {
+          "status": "found",
+          "specialist": "completed",
+          "people": [
+            {
+              "name": "Ada Li",
+              "role": "Plant Manager",
+              "sourceUrl": "https://example.test/team",
+              "quote": "Ada Li — Plant Manager",
+              "reason": "Role documented by employer",
+              "channels": [
+                {
+                  "name": "Lin Chen",
+                  "role": "Director",
+                  "channel": "lin@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "+212 555 010 111",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "ada@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "weird-shared@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "operations@example.test",
+                  "kind": "department",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "unverified@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "归属待核"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "procurement@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                },
+                {
+                  "name": "Ada Li",
+                  "role": "Plant Manager",
+                  "channel": "+212 (555) 019-999",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "key-fixture-2",
+      "dossier": {
+        "name": "C 无个人直联",
+        "country": "测试市场",
+        "city": "",
+        "aliases": [],
+        "website": "",
+        "addresses": [],
+        "facts": [],
+        "contacts": [
+          {
+            "name": "Sales",
+            "role": "销售",
+            "channel": "sales@example.test",
+            "kind": "department",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          }
+        ],
+        "match": "matched",
+        "depth": "incomplete",
+        "keyContacts": {
+          "status": "found",
+          "specialist": "completed",
+          "people": [
+            {
+              "name": "Ava Lin",
+              "role": "Plant Manager",
+              "sourceUrl": "https://example.test/team",
+              "quote": "Ava Lin — Plant Manager",
+              "reason": "Role documented by employer",
+              "channels": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "key-fixture-3",
+      "dossier": {
+        "name": "D 非负责人",
+        "country": "测试市场",
+        "city": "",
+        "aliases": [],
+        "website": "",
+        "addresses": [],
+        "facts": [],
+        "contacts": [],
+        "match": "matched",
+        "depth": "incomplete",
+        "keyContacts": {
+          "status": "found",
+          "specialist": "completed",
+          "people": [
+            {
+              "name": "Sam Ali",
+              "role": "Laboratory Technician",
+              "sourceUrl": "https://example.test/team",
+              "quote": "Sam Ali — Laboratory Technician",
+              "reason": "Role documented by employer",
+              "channels": [
+                {
+                  "name": "Sam Ali",
+                  "role": "Laboratory Technician",
+                  "channel": "sam@example.test",
+                  "kind": "person",
+                  "sourceUrl": "https://example.test/contacts",
+                  "status": "公开"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "key-fixture-4",
+      "dossier": {
+        "name": "E 旧记录",
+        "country": "测试市场",
+        "city": "",
+        "aliases": [],
+        "website": "",
+        "addresses": [],
+        "facts": [],
+        "contacts": [
+          {
+            "name": "Tia Lee",
+            "role": "Director",
+            "channel": "tia@example.test",
+            "kind": "person",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          }
+        ],
+        "match": "matched",
+        "depth": "incomplete",
+        "people": [
+          {
+            "name": "Tia Lee",
+            "role": "Director",
+            "sourceUrl": "https://example.test/team",
+            "quote": "Tia Lee — Director",
+            "reason": "Role documented by employer",
+            "channels": []
+          },
+          {
+            "name": "New Ali",
+            "role": "Assistant to Director",
+            "sourceUrl": "https://example.test/team",
+            "quote": "New Ali — Assistant to Director",
+            "reason": "Role documented by employer",
+            "channels": []
+          }
+        ]
+      }
+    },
+    {
+      "id": "key-fixture-5",
+      "dossier": {
+        "name": "F 明确无关键联系人",
+        "country": "测试市场",
+        "city": "",
+        "aliases": [],
+        "website": "",
+        "addresses": [],
+        "facts": [],
+        "contacts": [
+          {
+            "name": "Tia Lee",
+            "role": "Director",
+            "channel": "tia@example.test",
+            "kind": "person",
+            "sourceUrl": "https://example.test/contacts",
+            "status": "公开"
+          }
+        ],
+        "match": "matched",
+        "depth": "incomplete",
+        "keyContacts": {
+          "status": "not_found",
+          "specialist": "completed",
+          "people": []
+        },
+        "people": [
+          {
+            "name": "Tia Lee",
+            "role": "Director",
+            "sourceUrl": "https://example.test/team",
+            "quote": "Tia Lee — Director",
+            "reason": "Role documented by employer",
+            "channels": []
+          }
+        ]
+      }
+    }
+  ]
+}

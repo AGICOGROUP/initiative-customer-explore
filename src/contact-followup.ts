@@ -167,7 +167,7 @@ export function mergeContactFollowup(
       extra.facts.filter(
         (f) => f.kind === "fact" && reviewUrl(f.sourceUrl) && f.quote.trim(),
       ),
-      (f) => [f.category, f.sourceUrl, f.quote, f.claim],
+      (f) => [f.category, f.sourceUrl, f.quote, f.claim, f.eventDate],
     ),
     addresses: join(
       first.addresses,

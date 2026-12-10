@@ -22,10 +22,12 @@ export function companyQueue(
   research: (candidate: Candidate) => Promise<void>,
   signal: AbortSignal,
   concurrency = 10,
+  compare = (a: Candidate, b: Candidate) => candidatePriority(b) - candidatePriority(a),
 ) {
   const seen = new Set(completed);
   const pending: Candidate[] = [];
   const lanes = new Set<Promise<void>>();
+  let background: Promise<void> | undefined;
   let failure: { error: unknown } | undefined;
   async function work() {
     while (pending.length && !failure && !signal.aborted) {
@@ -39,7 +41,7 @@ export function companyQueue(
   function start() {
     while (
       pending.length &&
-      lanes.size < concurrency &&
+      lanes.size + Number(Boolean(background)) < concurrency &&
       !failure &&
       !signal.aborted
     ) {
@@ -52,6 +54,18 @@ export function companyQueue(
     }
   }
   return {
+    tryBackground(task: () => Promise<void>) {
+      // A supplemental job never queues ahead of known baseline work. Keep
+      // another slot available for the next discovery batch.
+      if (background || pending.length || lanes.size + 1 >= concurrency || failure || signal.aborted) return false;
+      background = Promise.resolve().then(task).catch(error => {
+        failure = { error };
+      }).finally(() => {
+        background = undefined;
+        start();
+      });
+      return true;
+    },
     submit(candidates: Candidate[]) {
       const waiting = new Map(pending.map((candidate, i) => [candidateReceiptKey(candidate), i]));
       for (const candidate of candidates) {
@@ -65,11 +79,11 @@ export function companyQueue(
         waiting.set(candidateReceiptKey(candidate), pending.length);
         pending.push(candidate);
       }
-      pending.sort((a, b) => candidatePriority(b) - candidatePriority(a));
+      pending.sort(compare);
       start();
     },
     async drain() {
-      while (lanes.size) await Promise.all(lanes);
+      while (lanes.size || background) await Promise.all([...lanes, ...(background ? [background] : [])]);
       if (failure) throw failure.error;
       signal.throwIfAborted();
     },

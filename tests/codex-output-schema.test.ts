@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { codexOutputSchema, discoveryMcpSearch, type agent } from "../src/agent";
-import { contactFollowupSchema, discoveryAgentSchema, discoverySchema, inventoryDiscoveryAgentSchema, researchDossierSchema } from "../src/domain";
+import { companyDiscoveryAgentSchema, contactFollowupSchema, discoveryAgentSchema, discoverySchema, inventoryDiscoveryAgentSchema, researchDossierSchema } from "../src/domain";
 import { migrate, openDB } from "../src/db";
 import { Store } from "../src/store";
 import { Worker } from "../src/worker";
@@ -21,6 +21,7 @@ function checkStrict(value: unknown, path = "") {
 test("actual Codex CLI discovery and delegation receipt schemas use required keys at every object", () => {
   const schema = JSON.parse(codexOutputSchema(discoveryAgentSchema));
   checkStrict(schema);
+  checkStrict(JSON.parse(codexOutputSchema(companyDiscoveryAgentSchema)));
   checkStrict(JSON.parse(codexOutputSchema(inventoryDiscoveryAgentSchema)));
   assert.ok(schema.properties.candidates.items.required.includes("location"));
   const saved = { candidates: [{ name: "Legacy company", website: "", reason: "" }],
@@ -152,5 +153,41 @@ test("manual continuation recognizes legacy receipt failures on arbitrary tasks 
     assert.deepEqual(checkpoint.discovery.candidates, [add]);
     assert.equal(checkpoint.resumedDiscoveryGeneration, 1);
     assert.ok((await store.events(id)).some(e => e.kind === "discovery_checkpoint_recovery"));
+  } finally { await db.close(); }
+});
+
+test("a continuation inherits an old TLS error and advances from batch 9 without repeating settled companies", async () => {
+  const db = await openDB(":memory:");
+  try {
+    await migrate(db);
+    const store = new Store(db);
+    const input = { country: "巴西", product: "水泥生产线", type: "中小型水泥厂", target: 200,
+      notes: "尽可能多的找到目标公司为准,暂不考虑是否有产品采购需求, 尽可能详细的挖出企业背景信息" };
+    const parent = await store.create("tls-error-parent", input);
+    const candidates = [{ name: "Arquivo confirmado Ltda", website: "", reason: "" }];
+    await store.checkpoint(parent.id, { done: [candidates[0].name],
+      discovery: { candidates, queries: ["已覆盖的地区"], coverage: "", nextSteps: [] },
+      discoveryProgress: { batchesDone: 9, failedBatches: 1, uncoveredBatches: [9], stopReason: "error", complete: false } });
+    await store.event(parent.id, "discovery_attempt_error", "历史流中断", {
+      error: "Error: Reconnecting... 2/5 (stream disconnected before completion: IO error: peer closed connection without sending TLS close_notify ... unexpected-eof)",
+    });
+    await store.finish(parent.id, "partial", "历史断点");
+    const id = "tls-recovery-child";
+    await store.ensureRun(id, parent.input, parent.id);
+    const receiver: typeof agent = async (prompt, schema) => {
+      assert.equal(schema, discoveryAgentSchema);
+      assert.match(prompt, /第 10\//u);
+      assert.match(prompt, /"uncoveredBatches":\[9\]/u);
+      assert.match(prompt, /按企业与条件的匹配度发现/u);
+      assert.doesNotMatch(prompt, /首批先找能反查合同或投资披露的设备选型/u);
+      throw Error("isolated proof completed");
+    };
+    await new Worker(store, null, undefined, undefined, 1, receiver).tick(id);
+    const events = await store.events(id);
+    assert.deepEqual(events.find(e => e.kind === "discovery_checkpoint_recovery")?.payload,
+      { previousBatch: 9, reason: "connection" });
+    assert.match(String(events.findLast(e => e.kind === "discovery_attempt_error")?.message ?? ""), /第 10 批/u);
+    assert.equal((await store.run(id)).checkpoint.discoveryProgress.batchesDone, 10);
+    assert.equal((await store.run(parent.id)).checkpoint.discoveryProgress.batchesDone, 9);
   } finally { await db.close(); }
 });

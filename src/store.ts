@@ -1,4 +1,6 @@
+import type { LoggedReportReview } from "./independent-report-review";
 import { randomUUID, createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { archiveResearchCandidates, type DB } from "./db";
 import { hostname, legalName, mergeDossiers, normalized, registration, sameEntity } from "./company-identity";
 import {
@@ -7,6 +9,8 @@ import {
   type Dossier,
   type ResearchSubmission,
   type ContactFollowup,
+  type KeyContactFollowup,
+  type KeyContactResearch,
   type ResearchInput,
 } from "./domain";
 const regionAliases = new Map<string, string>();
@@ -26,6 +30,9 @@ for (let a = 65; a <= 90; a++)
 const region = (s: string) => regionAliases.get(normalized(s)) || normalized(s);
 const cleanEventText = (value: string) =>
   value.replaceAll("\0", "").toWellFormed();
+import type { ConsolidationResult } from "./source-consolidation";
+type StoredDossierCard = { id:string; run_id:string; dossier:Dossier };
+
 export class Store {
   private pendingSubmissions = Promise.resolve();
   private pendingDossiers = Promise.resolve();
@@ -80,6 +87,85 @@ export class Store {
       [id, candidate, json],
     );
   }
+  async claimSourceConsolidation(id: string, candidate: string) {
+    const result = await this.db.query(
+      `UPDATE research_submissions SET source_consolidation='{"state":"attempted"}'::jsonb
+       WHERE run_id=$1 AND candidate_name=$2 AND source_consolidation IS NULL RETURNING candidate_name`,
+      [id, candidate]);
+    return result.rows.length === 1;
+  }
+
+  async sourceConsolidation(id: string, candidate: string) {
+    const result = await this.db.query<{source_consolidation: {
+      state: "attempted" | "failed" | "submitted"; value?: ConsolidationResult | LoggedReportReview
+    } | null}>(
+      "SELECT source_consolidation FROM research_submissions WHERE run_id=$1 AND candidate_name=$2",
+      [id,candidate],
+    );
+    return result.rows[0]?.source_consolidation;
+  }
+
+  async finishSourceConsolidation(id: string, candidate: string, value?: ConsolidationResult | LoggedReportReview) {
+    await this.db.query(
+      `UPDATE research_submissions SET source_consolidation=$3::jsonb
+       WHERE run_id=$1 AND candidate_name=$2 AND source_consolidation->>'state'='attempted'`,
+      [id, candidate, JSON.stringify(value ? { state: "submitted", value } : { state: "failed" })]);
+  }
+
+  async keyContactResearch(id: string, candidate: string) {
+    const result = await this.db.query<{ key_contact_research: KeyContactResearch | null }>(
+      "SELECT key_contact_research FROM research_submissions WHERE run_id=$1 AND candidate_name=$2",
+      [id, candidate],
+    );
+    return result.rows[0]?.key_contact_research;
+  }
+  async claimKeyContactResearch(id: string, candidate: string, leaseMs: number) {
+    const result = await this.db.query<{ token: string }>(
+      `UPDATE research_submissions s SET key_contact_research =
+         jsonb_build_object(
+           'state','started','token',gen_random_uuid()::text,'generation',r.resume_count,
+           'attempt',COALESCE((s.key_contact_research->>'attempt')::int,
+             CASE WHEN s.key_contact_research IS NULL THEN 0 ELSE 1 END)+1,
+           'leaseUntil', floor(extract(epoch FROM clock_timestamp())*1000)::bigint+$3::bigint)
+         || CASE WHEN s.key_contact_research ? 'receipt' THEN
+           jsonb_build_object('receipt',s.key_contact_research->'receipt') ELSE '{}'::jsonb END
+       FROM runs r WHERE s.run_id=$1 AND s.candidate_name=$2 AND r.id=s.run_id
+         AND r.status='running'
+         AND (s.key_contact_research IS NULL OR (
+           r.resume_count>COALESCE((s.key_contact_research->>'generation')::int,0)
+           AND COALESCE((s.key_contact_research->>'attempt')::int,1)<2
+           AND (
+             s.key_contact_research->>'state'='failed'
+             AND (s.key_contact_research->>'reason' IN ('interrupted','format_error','timed_out')
+               OR s.key_contact_research->>'reason' IS NULL AND EXISTS (
+                 SELECT 1 FROM events e WHERE e.run_id=s.run_id AND e.kind='key_contact_error'
+                   AND e.payload->>'candidateKey'=s.candidate_name
+                   AND e.payload#>>'{data,error}' LIKE '%"invalid_type"%'
+                   AND e.payload#>>'{data,error}' LIKE '%"subject"%'))
+             OR s.key_contact_research->>'state'='submitted'
+               AND s.key_contact_research->>'interrupted'='true'
+             OR s.key_contact_research->>'state'='started' AND (
+               COALESCE((s.key_contact_research->>'leaseUntil')::bigint,0)
+                 <=floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+               OR EXISTS (SELECT 1 FROM runs parent WHERE parent.id=r.parent_id
+                 AND parent.status IN ('partial','failed','cancelled'))))))
+       RETURNING s.key_contact_research->>'token' AS token`,
+      [id, candidate, Math.max(1, Math.floor(leaseMs))],
+    );
+    return result.rows[0]?.token;
+  }
+  async finishKeyContactResearch(id: string, candidate: string, token: string, receipt?: KeyContactFollowup,
+    interrupted = false, reason?: import("./domain").SpecialistState) {
+    const value = receipt ? { state: "submitted", receipt, interrupted } : { state: "failed", reason };
+    const result = await this.db.query(
+      `UPDATE research_submissions SET key_contact_research =
+         (key_contact_research - 'token' - 'leaseUntil') || $4::jsonb
+       WHERE run_id=$1 AND candidate_name=$2 AND key_contact_research->>'state'='started'
+         AND key_contact_research->>'token'=$3 RETURNING candidate_name`,
+      [id, candidate, token, JSON.stringify(value, (_, v) => typeof v === "string" ? cleanEventText(v) : v)],
+    );
+    return result.rows.length === 1;
+  }
   async event(
     id: string,
     kind: string,
@@ -113,8 +199,7 @@ export class Store {
     if (JSON.stringify(r.rows[0].input) !== JSON.stringify(input)) {
       const same = Object.keys(input).every(
         (k) =>
-          JSON.stringify(r.rows[0].input[k]) ===
-          JSON.stringify((input as any)[k]),
+          isDeepStrictEqual(r.rows[0].input[k], (input as Record<string, unknown>)[k]),
       );
       if (!same) throw Error("同一提交标识不能用于不同条件");
     }
@@ -156,8 +241,8 @@ export class Store {
         INSERT INTO run_customers(run_id,company_id,version_id,relation)
         SELECT run_id,company_id,id,'复用' FROM copied_versions
       ), copied_receipts AS (
-        INSERT INTO research_submissions(run_id,candidate_name,submission,received_at,contact_followup)
-        SELECT c.id,s.candidate_name,s.submission,s.received_at,s.contact_followup
+        INSERT INTO research_submissions(run_id,candidate_name,submission,received_at,contact_followup,key_contact_research,source_consolidation)
+        SELECT c.id,s.candidate_name,s.submission,s.received_at,s.contact_followup,s.key_contact_research,s.source_consolidation
         FROM parent p JOIN research_submissions s ON s.run_id=p.id CROSS JOIN created c
       ), copied_candidates AS (
         INSERT INTO research_candidates(run_id,name,website,reason,discovered_at)
@@ -168,7 +253,7 @@ export class Store {
       SELECT c.id,e.kind,e.message,e.payload,e.created_at
       FROM parent p JOIN events e ON e.run_id=p.id CROSS JOIN created c
       WHERE e.kind IN ('codex','discovery_attempt_error','discovery_stopped','discovery','first_round_submitted',
-        'source_review','source_review_error','excluded','customer')
+        'source_review','source_review_error','excluded','customer','key_contact_error')
       ORDER BY e.id`,
       [id, `web:${id}`, JSON.stringify(input), parentId ?? null],
     );
@@ -258,17 +343,17 @@ export class Store {
       await this.db.query(
         runId
           ? `SELECT c.id,v.dossier,v.created_at,rc.relation,v.run_id,(SELECT input FROM runs WHERE id=v.run_id) AS profile FROM run_customers rc JOIN versions v ON v.id=rc.version_id JOIN companies c ON c.id=v.company_id WHERE rc.run_id=$1 ${companyIds ? "AND rc.company_id=ANY($2::text[])" : ""} ORDER BY v.created_at`
-          : `SELECT DISTINCT ON(c.id) c.id,v.dossier,v.created_at,v.run_id,'最新' AS relation,(SELECT input FROM runs WHERE id=v.run_id) AS profile FROM companies c JOIN versions v ON v.company_id=c.id ORDER BY c.id,v.created_at DESC`,
-        runId ? (companyIds ? [runId, companyIds] : [runId]) : [],
+          : `SELECT DISTINCT ON(c.id) c.id,v.dossier,v.created_at,v.run_id,'最新' AS relation,(SELECT input FROM runs WHERE id=v.run_id) AS profile FROM companies c JOIN versions v ON v.company_id=c.id WHERE ($1::text[] IS NULL OR c.id=ANY($1::text[])) ORDER BY c.id,v.created_at DESC`,
+        runId ? (companyIds ? [runId, companyIds] : [runId]) : [companyIds ?? null],
       )
     ).rows;
   }
-  save(id: string, value: unknown) {
-    const write = this.pendingDossiers.then(() => this.saveDossier(id, value));
+  save(id: string, value: unknown, enrichment = false, boundCompanyId?: string) {
+    const write = this.pendingDossiers.then(() => this.saveDossier(id, value, enrichment, boundCompanyId));
     this.pendingDossiers = write.then(() => {}, () => {});
     return write;
   }
-  private async saveDossier(id: string, value: unknown) {
+  private async saveDossier(id: string, value: unknown, enrichment: boolean, boundCompanyId?: string) {
     let d = validateDossier(value);
     const registrationKey = registration(d);
     let key = createHash("sha256")
@@ -276,14 +361,19 @@ export class Store {
         `${region(d.country)}|${registrationKey || [legalName(d.name), normalized(d.city) || hostname(d.website)].join("|")}`,
       )
       .digest("hex");
-    const existing: any[] = await this.cards();
-    const matches = existing.filter(
-      (c) =>
-        region(c.dossier.country) === region(d.country) &&
-        sameEntity(c.dossier, d),
-    );
-    const registered = registrationKey && matches.filter(c => registration(c.dossier) === registrationKey);
-    const same = registered && registered.length === 1 ? registered[0] : matches.length === 1 ? matches[0] : undefined;
+    let same: StoredDossierCard | undefined;
+    if (boundCompanyId) {
+      const bound = (await this.cards(id,[boundCompanyId]))[0] as StoredDossierCard | undefined;
+      if (!bound || legalName(bound.dossier.name) !== legalName(d.name) || region(bound.dossier.country) !== region(d.country) ||
+          (registrationKey && registration(bound.dossier) && registrationKey !== registration(bound.dossier)))
+        throw Error("已知企业编号与当前档案不一致");
+      same = bound;
+    } else {
+      const existing=await this.cards() as StoredDossierCard[];
+      const matches=existing.filter(c=>region(c.dossier.country)===region(d.country) && sameEntity(c.dossier,d));
+      const registered=registrationKey && matches.filter(c=>registration(c.dossier)===registrationKey);
+      same=registered && registered.length===1 ? registered[0] : matches.length===1 ? matches[0] : undefined;
+    }
     if (same) {
       const found = await this.db.query<any>(
         "SELECT identity_key FROM companies WHERE id=$1",
@@ -298,12 +388,13 @@ export class Store {
       `WITH c AS (INSERT INTO companies(id,identity_key,name) VALUES($1,$2,$3) ON CONFLICT(identity_key) DO UPDATE SET updated_at=now() RETURNING id), v AS (INSERT INTO versions(id,company_id,run_id,dossier) SELECT $4,c.id,$5,$6 FROM c ON CONFLICT(company_id,run_id) DO UPDATE SET dossier=EXCLUDED.dossier RETURNING id,company_id), r AS (INSERT INTO run_customers(run_id,company_id,version_id,relation) SELECT $5,v.company_id,v.id,CASE WHEN v.company_id=$1 THEN '新增' ELSE '更新' END FROM v ON CONFLICT(run_id,company_id) DO UPDATE SET version_id=EXCLUDED.version_id RETURNING *) SELECT * FROM r`,
       [company, key, d.name, version, id, JSON.stringify(d)],
     );
-    await this.event(id, "customer", `保存客户：${d.name}`, {
+    await this.event(id, enrichment ? "customer_enriched" : "customer",
+      `${enrichment ? "更新客户负责人资料" : "保存客户"}：${d.name}`, {
       companyId: result.rows[0].company_id,
       depth: d.depth,
       merged: Boolean(same?.run_id === id),
     });
-    return result.rows[0];
+    return { ...result.rows[0], dossier:d } as { company_id:string; dossier:Dossier };
   }
   async stats(date: string) {
     return (

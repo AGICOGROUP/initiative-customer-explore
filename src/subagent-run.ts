@@ -3,6 +3,22 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { policyRejection } from "./agent-policy";
 
+// Native open results name the URL that actually returned page content, which
+// can differ from requested actions and search snippets in the same batch.
+export function observedNativeOpenUrls(item: {
+  type?: string; kind?: string; action?: {type?: string};
+  results?: Array<{type?: string; ref_id?: string; url?: string; title?: string; snippet?: string}>;
+}) {
+  if (!["WebSearch", "Extension"].includes(item.type ?? "") ||
+      !["openPage","findInPage","other"].includes(item.action?.type ?? "")) return [];
+  return [...new Set((item.results ?? []).flatMap(result =>
+    result.type === "text_result" && /^(?:turn\d+)?view\d+$/u.test(result.ref_id ?? "") &&
+    typeof result.url === "string" && /^https?:\/\//u.test(result.url) &&
+    !/internal error|access denied|not accessible|forbidden/iu.test(result.title ?? "") &&
+    /^Total (?:lines|pages):\s*[1-9]\d*/iu.test(result.snippet ?? "") ? [result.url] : [],
+  ))];
+}
+
 export const companyCheckpointPrefix = "AGICO_CONTACT_CHECKPOINT\n";
 
 type TrackEvent = (kind: string, message: string, data: unknown) => void;
@@ -11,10 +27,10 @@ export function parseSubagentResult(message: string): unknown {
   const value = message
     .trim()
     .replace(/^\`\`\`(?:json)?\s*([\s\S]+?)\s*\`\`\`$/i, "$1");
-  // Preserve quoted text while tolerating the trailing commas a child may generate.
+  // Preserve quoted text while tolerating trailing commas and literal line breaks.
   return JSON.parse(
     value.replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g, (part) =>
-      part === "," ? "" : part,
+      part === "," ? "" : part.replace(/[\u0000-\u001f]/gu, character => JSON.stringify(character).slice(1, -1)),
     ),
   );
 }
@@ -172,7 +188,9 @@ export function trackSubagent(
             item?.kind === "web.search" ||
             publicWeb || gateway
           ) {
-            const success = !gateway || (item.status === "completed" && !item.result?.isError);
+            const failed = gateway && item.status !== "completed" || (gateway || publicWeb) &&
+              (item.error || item.result?.isError || item.status && item.status !== "completed");
+            const success = !failed;
             if (success) child.searches++;
             record(success ? "search" : "source_tool_error",
               success ? item.query || "子代理网页检索" : "子代理公开资料网关本次调用未完成", {
@@ -190,6 +208,7 @@ export function trackSubagent(
                       ),
                   }
                 : item.action,
+              openedUrls: success ? observedNativeOpenUrls(item) : [],
               agentId: payload.thread_id,
             });
           }

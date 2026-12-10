@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { DB } from "./db";
-import { dossierSchema } from "./domain";
+import { dossierSchema, type Dossier } from "./domain";
+import { mergeCompanyChannelRepair, type CompanyChannelRepair } from "./company-channel-repair";
 
 const ownership = {
   owner: z.string().min(1).max(100),
@@ -41,6 +42,7 @@ export class RemoteRuns {
       lease_until timestamptz NOT NULL, last_seq integer NOT NULL DEFAULT 0,
       result jsonb, result_digest text
     )`);
+    await this.db.query("ALTER TABLE remote_runs ADD COLUMN IF NOT EXISTS company_channel_repairs jsonb NOT NULL DEFAULT '{}'");
     await this.db.query(`CREATE TABLE IF NOT EXISTS remote_runners(
       owner text PRIMARY KEY, last_seen timestamptz NOT NULL
     )`);
@@ -195,17 +197,18 @@ export class RemoteRuns {
     return result.rows.length > 0;
   }
 
-  async cards(id?: string) {
+  async cards(id?: string, companyId?: string) {
     return (
-      await this.db.query(
+      await this.db.query<{card: {dossier: Dossier}; repair: CompanyChannelRepair | null}>(
         `
-      SELECT DISTINCT ON (card->>'id') card FROM remote_runs q JOIN runs r ON r.id=q.run_id
+      SELECT DISTINCT ON (card->>'id') card, q.company_channel_repairs->(card->>'id') AS repair FROM remote_runs q JOIN runs r ON r.id=q.run_id
       CROSS JOIN LATERAL jsonb_array_elements(q.result->'cards') AS card
-      WHERE ($1::text IS NULL OR q.run_id=$1) ORDER BY card->>'id',r.updated_at DESC
+      WHERE ($1::text IS NULL OR q.run_id=$1) AND ($2::text IS NULL OR card->>'id'=$2)
+      ORDER BY card->>'id',r.updated_at DESC
     `,
-        [id ?? null],
+        [id ?? null, companyId ?? null],
       )
-    ).rows.map((row) => row.card);
+    ).rows.map(({card,repair})=>repair ? {...card,dossier:mergeCompanyChannelRepair(card.dossier,repair)} : card);
   }
 
   async stats(date: string) {

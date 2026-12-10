@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { inventoryDiscoveryPrompt, inventoryHandoff, inventoryPlan, isInventoryDiscovery } from "../src/inventory-discovery";
 import { catalogLeads, isBrazilCementCatalog } from "../src/snic-directory";
 import { discoverInBatches } from "../src/discovery";
-import { discoveryAgentSchema, inputSchema, inventoryDiscoveryAgentSchema } from "../src/domain";
+import { companyDiscoveryAgentSchema, inputSchema, inventoryDiscoveryAgentSchema } from "../src/domain";
 import { openDB, migrate } from "../src/db";
 import { Store } from "../src/store";
 import { Worker } from "../src/worker";
@@ -66,10 +66,10 @@ test("Chinese inventory notes carry their scope through the same historical disc
       let called = 0;
       const capture: typeof agent = async (prompt, schema) => {
         called++;
-        assert.equal(schema, discoveryAgentSchema);
-        assert.match(prompt, /首批先找能反查合同或投资披露的设备选型/u);
-        assert.match(prompt, /试探|前面未完成批次/u);
-        assert.equal(prompt.includes("本次提交明确限定企业盘点"), inventory);
+        assert.equal(schema, companyDiscoveryAgentSchema);
+        assert.equal(prompt.includes("优先核实公开采购线索"), !inventory);
+        assert.match(prompt, /地区 × 细分活动 × 来源类型/u);
+        assert.equal(prompt.includes("用户未要求采购研判"), inventory);
         assert.doesNotMatch(prompt, /本批唯一调查方向|规模未明填 unverified/u);
         throw Error("isolated capture after prompt");
       };

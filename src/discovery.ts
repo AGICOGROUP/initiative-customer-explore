@@ -9,10 +9,16 @@ import { AgentProcessExit } from "./agent-exit";
 import { transientAgentConnectionError } from "./agent-network";
 import { DiscoveryReceiptError, discoveryReceiptMessages, type DiscoveryReceiptReason } from "./discovery-receipt";
 import { isRepeatedSourceDirection, mergeInventoryCoverage, type InventoryCoverage, type inventoryHandoff } from "./inventory-discovery";
+import type { discoverySourceReport } from "./domain";
+import type { DirectoryState } from "./directory-discovery";
 
 type Discovery = z.infer<typeof discoverySchema>;
 export type DiscoveryState = {
   discovery: Discovery;
+  directory?: DirectoryState;
+  directoryFlight?: { batch: number; group: string; alternatives: string[]; fingerprints: string[] };
+  directoryFence?: { groups: string[]; fingerprints: string[]; quarantined: string[] };
+  uncertainDirectoryBatches?: number[];
   inventoryCoverage?: InventoryCoverage;
   batchesDone: number;
   failedBatches: number;
@@ -24,11 +30,13 @@ export type DiscoveryState = {
   noNewBatches?: number;
   remainingDirections?: string[];
   attemptedDirections?: string[];
+  sourceYields?: (z.infer<typeof discoverySourceReport> & { scans: number; reads?: number; newCompanies: number; lastBatch: number })[];
   policyBatches?: number[];
   rejectedDirections?: string[];
   consecutivePolicy?: number;
-  policyStopDetail?: "consecutive" | "unbound" | "no_independent_direction";
-  stopReason?: "target" | "coverage" | "no_progress" | "connection" | "receipt" | "error" | "policy";
+  policyStopDetail?: "consecutive" | "unbound" | "no_independent_direction" | "task_scope";
+  batchYields?: { batch: number; direction: string; elapsedMs: number; newCompanies: number }[];
+  stopReason?: "budget" | "target" | "coverage" | "no_progress" | "connection" | "receipt" | "error" | "policy";
 };
 type BatchFailureReason = DiscoveryReceiptReason | "connection" | "search_limit" | "error";
 export function discoveryFailureLabel(reason: BatchFailureReason) {

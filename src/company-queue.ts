@@ -3,7 +3,7 @@ import type { discoverySchema } from "./domain";
 
 export type Candidate = z.infer<typeof discoverySchema>["candidates"][number];
 export const candidateReceiptKey = (candidate: Candidate) =>
-  candidate.location ? `${candidate.name} @ ${candidate.location}` : candidate.name;
+  candidate.discoveryKey ?? (candidate.location ? `${candidate.name} @ ${candidate.location}` : candidate.name);
 
 export function candidatePriority(candidate: Candidate) {
   const lead = candidate.lead;

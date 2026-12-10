@@ -5,8 +5,11 @@ import { discoverInBatches, type DiscoveryState } from "../src/discovery";
 import { AgentPolicyError, policyRejection } from "../src/agent-policy";
 import { DiscoveryReceiptError } from "../src/discovery-receipt";
 import { AgentProcessExit } from "../src/agent-exit";
+import { discoverHistoricalBatches } from "../src/historical-research/discovery";
+import { transientAgentConnectionError } from "../src/agent-network";
 
 const transient = new Error("workspace routing discovery failed: MCP startup failed, handshaking with MCP server failed");
+const interruptedStream = new Error("Reconnecting... 2/5 (stream disconnected before completion: IO error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof)");
 const batchResult = (batch: number, size: number, more = true) => ({
   candidates: Array.from({ length: size }, (_, i) => ({
     name: `Fresh plant ${batch}-${i}`, website: "", reason: "Isolated candidate",
@@ -14,6 +17,37 @@ const batchResult = (batch: number, size: number, more = true) => ({
   queries: [`specific query ${batch}`],
   coverage: `region ${batch}`,
   nextSteps: more ? [`uncovered region ${batch + 1}`] : [],
+});
+
+test("historical discovery retries the production TLS EOF, then switches direction after the failed batch", async () => {
+  assert.equal(transientAgentConnectionError(interruptedStream), true);
+  assert.equal(transientAgentConnectionError(Error("HTTP 401 " + interruptedStream.message)), false);
+  const calls: [number, string | undefined][] = [];
+  const retries: number[] = [];
+  const skips: number[] = [];
+  let delivered = false;
+  const initial: DiscoveryState = {
+    discovery: { ...batchResult(8, 1), nextSteps: ["primary authority", "independent authority"] },
+    batchesDone: 8, failedBatches: 0,
+  };
+  const result = await discoverHistoricalBatches({
+    limit: 96, signal: new AbortController().signal, previous: initial,
+    retryDelays: [0, 0], reconnectDelays: [0, 0],
+    nextBatch: async () => ({ count: delivered ? 0 : 1 }),
+    onRetry: async (_batch, attempt) => { retries.push(attempt); },
+    onSkip: async batch => { skips.push(batch); },
+    save: async state => { delivered = state.discovery.candidates.length === 2; },
+    search: async ({ batch, direction }) => {
+      calls.push([batch, direction]);
+      if (batch === 9) throw interruptedStream;
+      return batchResult(batch, 1, false);
+    },
+  });
+  assert.deepEqual(calls, [[9, "primary authority"], [9, "primary authority"], [9, "primary authority"], [10, "independent authority"]]);
+  assert.deepEqual(retries, [1, 2]);
+  assert.deepEqual(skips, [9]);
+  assert.deepEqual(result.uncoveredBatches, [9]);
+  assert.equal(result.stopReason, "target");
 });
 
 test("CLI exits after starting batch 16, records the incomplete batch and advances to the next direction", async () => {

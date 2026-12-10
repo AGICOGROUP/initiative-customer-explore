@@ -1,9 +1,75 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
+import ExcelJS from "exceljs";
+import { customerSummaries } from "../src/customer-summary";
+import { customerWorkbook } from "../src/customer-workbook";
 import { migrate, openDB } from "../src/db";
-import { RemoteRuns } from "../src/remote-runs";
+import { prepareDossier, type Dossier } from "../src/domain";
+import { RemoteRuns, remoteResult } from "../src/remote-runs";
 import { Store } from "../src/store";
+
+test("a partial remote Pro delivery retains the verified company fields through the dynamic workbook", async () => {
+  const db = await openDB(":memory:");
+  try {
+    await migrate(db);
+    const remote = new RemoteRuns(db);
+    await remote.migrate();
+    const run = await new Store(db).create("remote-pro-partial", {country:"摩洛哥",product:"水泥设备"});
+    const claim = await remote.claim("fixture");
+    const name = "Ciment Témoin S.A.";
+    const website = "https://cement.example/";
+    const sourceUrl = website + "public/company";
+    const headquarters = "621 boulevard Panoramique, Casablanca";
+    const proof = (field: NonNullable<Dossier["disclosures"]>[number]["field"], value: string, purpose = "") =>
+      ({field,value,purpose,sourceUrl,quote:name + " " + value,subject:name,originalRead:true as const,name:"",date:""});
+    const base = prepareDossier({name,country:"摩洛哥",city:"Casablanca",identityEvidence:"公开法人原文",
+      website:"https://parent.example/",aliases:[],business:"",fit:"",match:"pending",depth:"incomplete",
+      addresses:[],contacts:[],size:"",activity:"",lastActivityDate:"",procurementRole:"",opportunity:"",
+      score:null,grade:"待评估",reasons:[],tags:[],suggestion:"",facts:[],gaps:[]});
+    const regionalPlant = {id:"north",site:headquarters,date:"",process:"grinding",capacity:"",sourceUrl,
+      quote:"Ciment Témoin S.A. operates the grinding unit at " + headquarters,status:"operating" as const};
+    const d: Dossier = {...base,researchStatus:"Pro 已调查",addresses:[{type:"总部",address:headquarters,sourceUrl}],
+      discoveryResult:{status:"source-supported",evidence:[],registrationKey:"ICE:sample",facilities:[regionalPlant]},
+      disclosures:[proof("website",website),{...proof("office","contact@cement.example"),officialCompanyChannel:true},
+        {...proof("business","母公司集团画像","公开企业画像"),subject:"Parent S.A."},
+        proof("business","摩洛哥水泥与熟料生产","公开企业画像"),
+        {...proof("office","sales@parent.example"),subject:"Parent S.A."},
+        {...proof("profileFact","前任采购经理","历史职务披露"),name:"Redacted Former Officer"}],
+      keyContacts:{status:"found",specialist:"not_needed",people:[
+        {name:"Redacted A",role:"Directeur des Achats",sourceUrl,quote:"Redacted A, Directeur des Achats",reason:"官网管理名单",
+          channels:[{kind:"person",name:"Redacted A",role:"Directeur des Achats",sourceUrl,status:"已核实",channel:"person.a@cement.example"}]},
+        {name:"Redacted B",role:"Directeur Technique",sourceUrl,quote:"Redacted B, Directeur Technique",reason:"官网管理名单",channels:[]},
+      ]}};
+    const cards = [{id:randomUUID(),run_id:run.id,created_at:"2026-12-09T00:00:00Z",relation:"新增",profile:null,dossier:d}];
+    const bytes = await customerWorkbook(cards, true);
+    const delivery = remoteResult.parse(JSON.parse(JSON.stringify({owner:"fixture",attempt:claim.attempt,status:"partial",
+      summary:"原件已核，部分字段待补",cards,excel:bytes.toString("base64"),sha256:createHash("sha256").update(bytes).digest("hex")})));
+    assert.equal(await remote.publish(run.id,delivery),true);
+    const saved = await remote.cards(run.id);
+    assert.deepEqual(saved[0].dossier.discoveryResult,d.discoveryResult);
+    assert.deepEqual(saved[0].dossier.keyContacts,d.keyContacts);
+    const [view] = customerSummaries(saved as typeof cards);
+    assert.equal(view.resultWebsite,website);
+    assert.equal(view.explicitProfile,"摩洛哥水泥与熟料生产");
+    assert.deepEqual(view.resultOfficeEmails,["contact@cement.example"]);
+    assert.deepEqual(view.sites,[headquarters]);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(Uint8Array.from(await customerWorkbook(saved as typeof cards,true)).buffer);
+    const sheet = wb.worksheets[0];
+    assert.equal(sheet.getCell("E2").hyperlink,website);
+    assert.equal(sheet.getCell("F2").text,"contact@cement.example");
+    assert.equal(sheet.getCell("J2").text,"person.a@cement.example");
+    assert.equal(sheet.getCell("K2").text,"Redacted B");
+    assert.equal(sheet.getCell("N2").text,"未核实");
+    assert.match(sheet.getCell("O2").text,/^摩洛哥水泥与熟料生产/);
+    assert.equal(sheet.getCell("Q2").text,headquarters);
+    assert.match(sheet.getCell("U2").text,/Redacted Former Officer/);
+    assert.equal((await remote.result(run.id))?.excel,delivery.excel);
+  } finally {
+    await db.close();
+  }
+});
 
 test("dashboard cursors remain exact, ordered, and scoped to one task", async () => {
   const db = await openDB(":memory:");

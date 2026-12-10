@@ -157,6 +157,19 @@ test("current, dated operations include attributable projects but exclude other 
     );
 });
 
+test("dated factory quality output requires the same verified factory and original report month", () => {
+  const dossier = { name: "Fixture Cement Ltd", aliases: [], facts: [] as Dossier["facts"] };
+  const identity = { ...fact("厂站归属", "ABC - Fábrica Laguna | Fixture Cement Ltd"), category: "主体与地点" as const,
+    sourceUrl: "https://supplier.example/plant.pdf" };
+  const output = { ...fact("每月质量控制证书", "TIPO/CLASSE: CPII-F 32\nFÁBRICA: ABC - FÁBRICA DE LAGUNA\nMÊS/ANO: MAIO/2026"),
+    category: "相关业务活跃" as const, eventDate: "2026-05", sourceUrl: "https://supplier.example/output.pdf" };
+  const today = new Date("2026-11-25T12:00:00Z");
+  assert.equal(recentOperatingFact({ ...dossier, facts: [identity, output] }, today), output);
+  assert.equal(recentOperatingFact({ ...dossier, facts: [output] }, today), undefined);
+  assert.equal(recentOperatingFact({ ...dossier, facts: [identity, { ...output, eventDate: "2026-06" }] }, today), undefined);
+  assert.equal(recentOperatingFact({ ...dossier, facts: [{ ...identity, sourceUrl: "https://unrelated.example/" }, output] }, today), undefined);
+});
+
 test("stale grade tags and restricted-purpose addresses cannot become profile tags or preferred contacts", () => {
   assert.deepEqual(
     profileTags([

@@ -9,15 +9,24 @@ import {
 } from "node:crypto";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
+import { isAbsolute, resolve } from "node:path";
+import { ResetConflict, resetState, resetWorkbench } from "./workbench-reset";
 import { networkInterfaces } from "node:os";
 import { openDB, migrate } from "./db";
 import { Store } from "./store";
 import { Worker } from "./worker";
-import { csvCell } from "./domain";
+import { csvCell, inputSchema, type Dossier } from "./domain";
+import { isRecoverableKeyContact } from "./key-contacts";
+import { buildContactCandidates, contactTargets } from "./contact-research";
+import { defaultResearchWorkflow } from "./research-workflow";
 import { codexThread } from "./agent";
 import { RemoteRuns, remoteEvent, remoteResult } from "./remote-runs";
 import { customerGrade } from "./customer-grade";
+import { customerWorkbook } from "./customer-workbook";
 import { disclosedDossier } from "./disclosures";
+import { CompanyFollowUp, type FollowUpCard } from "./company-follow-up";
+import { pruneTaskAudit, readTaskAudit } from "./task-audit";
+import { z } from "zod";
 
 const port = Number(process.env.PORT || 3100);
 const host = process.env.AGICO_LAN_HOST?.trim() || "127.0.0.1";
@@ -40,15 +49,61 @@ if (onLan) {
     throw Error("局域网试用须设置 AGICO_CODEX_THREAD_ID");
 }
 const address = `http://${host}:${port}`;
+const corePath = process.env.AGICO_CORE_DB;
+const runnerDir = process.env.AGICO_RUNNER_DIR;
+const lockPort = Number(process.env.AGICO_WORKBENCH_CORE_LOCK_PORT);
+const resetSettings = remoteMode && corePath && runnerDir && isAbsolute(corePath) &&
+  isAbsolute(runnerDir) && Number.isInteger(lockPort) && lockPort >= 1024 && lockPort <= 65535 &&
+  !process.env.DATABASE_URL?.startsWith("postgres") &&
+  resolve(corePath) !== resolve(process.env.DATABASE_URL || "data/web-queue")
+  ? { corePath, runnerDir, lockPort, backupRoot: resolve("data/reset-backups") }
+  : undefined;
+let confirmation: { token: string; revision: string; expires: number } | undefined;
+let workbenchMutation = Promise.resolve();
+
+async function beginWorkbenchMutation() {
+
+  // Serialize task creation/continuation from their source reads through
+  // persistence, so a concurrent clear cannot remove a new task's parent.
+  const previous = workbenchMutation;
+  let finish!: () => void;
+  workbenchMutation = new Promise<void>(resolve => { finish = resolve; });
+  await previous;
+  return finish;
+}
+
+
+function isLocalOperator(req: http.IncomingMessage, userRole: string) {
+  const peer = req.socket.remoteAddress?.replace(/^::ffff:/, "");
+  return userRole === "operator" && req.headers.host === `${host}:${port}` &&
+    (peer === host || peer === "127.0.0.1" || peer === "::1") &&
+    !["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"]
+      .some(header => header in req.headers);
+}
+
+function canReset(req: http.IncomingMessage, userRole: string) {
+  return !!resetSettings && isLocalOperator(req,userRole);
+}
+
 const db = await openDB(
   process.env.DATABASE_URL || (remoteMode ? "data/web-queue" : undefined),
 );
 await migrate(db);
+const pruneAudit = () => pruneTaskAudit(db).catch(() => console.error("任务审计清理失败"));
+const auditRetentionInterval = setInterval(pruneAudit, 60 * 60 * 1000).unref();
 const store = new Store(db);
 const remote = remoteMode ? new RemoteRuns(db) : undefined;
 if (remote) await remote.migrate();
 const worker = remote ? undefined : new Worker(store);
-const cardsFor = (id?: string) => (remote ? remote.cards(id) : store.cards(id));
+const rawCardsFor = (id?: string, companyId?: string) =>
+  remote ? remote.cards(id, companyId) : store.cards(id, companyId ? [companyId] : undefined);
+const followUp = new CompanyFollowUp(db, async (id, runId) =>
+  (await rawCardsFor(runId, id) as FollowUpCard[]).find(card => card.id === id),
+  undefined, undefined, async runId => await rawCardsFor(runId) as FollowUpCard[]);
+await followUp.recover();
+const cardsFor = async (id?: string) => followUp.project(await rawCardsFor(id) as FollowUpCard[]);
+const followUpInterval = setInterval(() => followUp.tick().catch(() => console.error("二次背调队列异常")), 1000);
+const followUpSubmission = z.object({ runId: z.uuid().optional(), requestId: z.uuid(), purpose:z.enum(["contacts","full"]).default("contacts") });
 await mkdir("data", { recursive: true });
 let secret = process.env.SESSION_SECRET;
 if (!secret) {
@@ -126,6 +181,7 @@ const server = http.createServer(async (req, res) => {
     });
     res.end(JSON.stringify(data));
   };
+  let finishMutation: (() => void) | undefined;
   try {
     if (url.pathname.startsWith("/api/runner/")) {
       if (!remote) return send({ error: "接口不存在" }, 404);
@@ -202,6 +258,42 @@ const server = http.createServer(async (req, res) => {
     if (!r) return send({ error: "请登录" }, 401);
     if (req.method !== "GET" && r !== "operator")
       return send({ error: "只读账号无法修改任务" }, 403);
+    const audit = /^\/api\/diagnostics\/runs\/([a-f0-9-]{36})$/.exec(url.pathname);
+    if (audit && req.method === "GET") {
+      if (!isLocalOperator(req,r)) return send({error:"仅工作台所在电脑的操作员可查阅后台日志"},403);
+      const cursor=url.searchParams.get("after") ?? "0";
+      if (!z.uuid().safeParse(audit[1]).success || !/^\d{1,19}$/.test(cursor) || BigInt(cursor) > 9223372036854775807n)
+        return send({error:"任务编号或日志游标无效"},400);
+      res.setHeader("Cache-Control","private, no-store");
+      return send(await readTaskAudit(db,audit[1],cursor));
+    }
+    if (url.pathname === "/api/workbench/reset" && req.method === "POST") {
+      if (!resetSettings || !canReset(req, r) || req.headers.origin !== address ||
+          (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin"))
+        return send({ error: "请在工作台所在电脑，以操作员身份执行清空" }, 403);
+      const value = await body(req, 1024);
+      if (value?.action === "preview") {
+        const state = await resetState(db);
+        if (state.busy) return send({ error: "有正在运行或排队的任务，请等任务结束" }, 409);
+        const token = randomBytes(32).toString("base64url");
+        confirmation = { token, revision: state.revision, expires: Date.now() + 120_000 };
+        return send({ token, tasks: state.count });
+      }
+      finishMutation = await beginWorkbenchMutation();
+      if (value?.action !== "confirm" || !confirmation ||
+          confirmation.token !== value.token || confirmation.expires < Date.now())
+        return send({ error: "清空确认已失效，请重新打开确认" }, 409);
+      const { revision } = confirmation;
+      confirmation = undefined;
+      try {
+        return send(await resetWorkbench(db, resetSettings, revision));
+      } catch (error) {
+        if (error instanceof ResetConflict) return send({ error: error.message }, 409);
+        console.error("工作台清空失败", error);
+        return send({ error: error instanceof Error && error.message.startsWith("清空未完成")
+          ? error.message : "清空失败，请检查工作台日志并刷新核对记录" }, 500);
+      }
+    }
     if (url.pathname === "/api/backup" && req.method === "POST") {
       if (remote) return send({ error: "公司站点请使用持久数据卷备份" }, 404);
       await mkdir("backups", { recursive: true });
@@ -225,6 +317,7 @@ const server = http.createServer(async (req, res) => {
       return send({
         status: "ok",
         role: r,
+        canReset: canReset(req, r),
         database: process.env.DATABASE_URL?.startsWith("postgres")
           ? "PostgreSQL"
           : "本地 PostgreSQL (PGlite)",
@@ -241,8 +334,24 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/runs" && req.method === "GET")
       return send(await store.listRuns(url.searchParams.get("summary") === "1"));
     if (url.pathname === "/api/runs" && req.method === "POST") {
-      const v = await body(req);
-      return send(await store.submitRun(v.key, v.input), 201);
+      const v = await body(req, 96_000);
+      finishMutation = await beginWorkbenchMutation();
+      let input = inputSchema.parse(v.input);
+      if (input.workflow === "customer-explore-plus")
+        return send({error:"旧版 Plus 仅用于已保存任务，新的水泥任务请使用普通入口"},400);
+      if (input.mode === "contacts") {
+        if (input.sourceRunId) {
+          const original = await store.run(input.sourceRunId);
+          if (!original || !["completed", "partial"].includes(original.status))
+            return send({ error: "请选择已交付的原任务" }, 400);
+          const targets = contactTargets(await cardsFor(original.id));
+          if (!targets.length) return send({ error: "原任务没有可补全的企业档案" }, 400);
+          input = inputSchema.parse({ ...input, country: original.input.country, type: original.input.type,
+            product: original.input.product, contactCompanies: targets });
+        }
+        input.target = buildContactCandidates(input.contactCompanies ?? []).length;
+      }
+      return send(await store.submitRun(v.key, defaultResearchWorkflow(input)), 201);
     }
     if (url.pathname === "/api/stats")
       return send(
@@ -254,6 +363,39 @@ const server = http.createServer(async (req, res) => {
         ),
       );
     if (url.pathname === "/api/customers") return send(await cardsFor());
+    const contactFill = /^\/api\/runs\/([a-f0-9-]{36})\/contact-fill$/.exec(url.pathname);
+    if (contactFill && (req.method === "GET" || req.method === "POST")) {
+      const id = contactFill[1];
+      const submit = req.method === "POST";
+      const value = submit ? followUpSubmission.pick({requestId:true}).safeParse(await body(req)) : undefined;
+      if (submit && !value?.success) return send({error:"批量补齐请求无效"},400);
+      if (submit) finishMutation = await beginWorkbenchMutation();
+      const run = await store.runActivity(id);
+      if (!run) return send({error:"任务不存在"},404);
+      if (submit && ["queued","running"].includes(run.status)) return send({error:"请等原任务交付后再补齐"},409);
+      return send(await followUp.contactsInRun(id,await rawCardsFor(id) as FollowUpCard[],
+        value?.data?.requestId),submit ? 202 : 200);
+    }
+    const supplement = /^\/api\/customers\/([a-zA-Z0-9_-]{1,128})\/follow-up$/.exec(url.pathname);
+    if (supplement && (req.method === "GET" || req.method === "POST")) {
+      const isSubmission = req.method === "POST";
+      if (isSubmission && r !== "operator") return send({error:"只读账号不能启动二次背调"},403);
+      const input = isSubmission ? followUpSubmission.safeParse(await body(req)) : undefined;
+      if (isSubmission && !input?.success) return send({error:"二次背调请求无效"},400);
+      const runId = input?.data?.runId ?? url.searchParams.get("runId") ?? undefined;
+      if (runId && !z.uuid().safeParse(runId).success) return send({error:"原始任务编号无效"},400);
+      if (isSubmission) finishMutation = await beginWorkbenchMutation();
+      const card = (await rawCardsFor(runId, supplement[1]) as FollowUpCard[]).find(c => c.id === supplement[1]);
+      if (!card) return send({error:"客户档案不存在"},404);
+      if (!input?.success) return send(await followUp.status(card));
+      const original = await store.runActivity(card.run_id);
+      if (!original || ["queued","running"].includes(original.status)) return send({error:"请等原任务交付后再补查"},409);
+      if (input.data.purpose === "full") return send({error:"该调查类型暂不可用"},503);
+      if (input.data.purpose === "contacts")
+        return send(await followUp.contactSingle(card,input.data.requestId,
+          await rawCardsFor(runId ?? card.run_id) as FollowUpCard[]),202);
+      return send(await followUp.submit(card,input.data.requestId),202);
+    }
     if (url.pathname === "/api/export") {
       let cards: any[] = await cardsFor(
         url.searchParams.get("run") || undefined,
@@ -343,17 +485,26 @@ const server = http.createServer(async (req, res) => {
           ...(rows.length > batch.length ? { more: true } : {}),
         });
       }
+      const continuation = match[2] === "continue" && req.method === "POST" ? await body(req) : undefined;
+      if (req.method === "POST" && ["continue", "cancel"].includes(match[2]))
+        finishMutation = await beginWorkbenchMutation();
       const run = await store.run(match[1]);
       if (!run) return send({ error: "任务不存在" }, 404);
       if (match[2] === "excel" && req.method === "GET") {
-        const artifact = await remote?.result(run.id);
-        if (!artifact?.excel)
+        const original = url.searchParams.get("original") === "1";
+        if (["queued", "running"].includes(run.status) || !(await remote?.excelReady(run.id)))
           return send({ error: "本轮 Excel 尚未就绪" }, 404);
-        const workbook = Buffer.from(artifact.excel, "base64");
+        const artifact = original ? await remote?.result(run.id) : undefined;
+        if (original && !artifact?.excel)
+          return send({ error: "原始 Excel 附件不存在" }, 404);
+        const workbook = artifact?.excel
+          ? Buffer.from(artifact.excel, "base64")
+          : await customerWorkbook(await cardsFor(run.id) as {id: string; dossier: Dossier}[],
+            run.input.workflow === "customer-explore-pro");
         res.writeHead(200, {
           "Content-Type":
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-          "Content-Disposition": `attachment; filename="customers-${run.id}.xlsx"`,
+          "Content-Disposition": `attachment; filename="${original ? "original" : "customers"}-${run.id}.xlsx"`,
           "Content-Length": workbook.length,
           "Cache-Control": "private, no-store",
         });
@@ -379,12 +530,14 @@ const server = http.createServer(async (req, res) => {
       if (match[2] === "continue" && req.method === "POST") {
         if (["queued", "running"].includes(run.status))
           return send({ error: "任务仍在运行" }, 409);
-        const v = await body(req);
+        const v = continuation;
         const allDone =
           run.checkpoint.discovery?.candidates?.length &&
           run.checkpoint.done?.length >=
             run.checkpoint.discovery.candidates.length;
-        const nextInput = allDone
+        const keepContactCheckpoint = remote && run.input.mode === "discover_contacts" &&
+          (await cardsFor(run.id) as { dossier: Dossier }[]).some(card => isRecoverableKeyContact(card.dossier));
+        const nextInput = allDone && run.input.mode !== "contacts" && !keepContactCheckpoint
           ? {
               ...run.input,
               notes:
@@ -431,11 +584,16 @@ const server = http.createServer(async (req, res) => {
     send({ error: "接口不存在" }, 404);
   } catch (e) {
     send({ error: String(e).slice(0, 1200) }, 400);
+  } finally {
+    finishMutation?.();
   }
 });
 server.listen(port, host, () => console.log(`客户研究工作台 ${address}`));
 async function shutdown() {
   clearInterval(interval);
+  clearInterval(followUpInterval);
+  clearInterval(auditRetentionInterval);
+  followUp.stop();
   worker?.controller?.abort();
   server.close();
   setTimeout(() => process.exit(0), 3000).unref();

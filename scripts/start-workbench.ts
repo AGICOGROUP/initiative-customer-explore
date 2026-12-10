@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parse } from "dotenv";
+import { desktopCoreLockPort } from "../src/workbench-core-lock";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const resolveLocal = (path: string) => resolve(root, path);
@@ -42,7 +43,8 @@ async function healthy(origin: string, runner = false) {
     }
     await wait(500);
   }
-  throw Error(`启动检查超时，请查看 ${logs} 中的日志`);
+  const problem = runner ? "工作台已响应，Codex 执行器心跳未就绪" : "工作台网站未响应";
+  throw Error(`${problem}。请查看 ${logs} 中的日志后重试。`);
 }
 
 async function launch(name: string, args: string[], env: NodeJS.ProcessEnv) {
@@ -67,7 +69,11 @@ try {
     lock.once("error", reject);
     lock.listen({ host: local, port: launchPort, exclusive: true }, resolve);
   });
-  const host = parse(await readFile(resolveLocal(".env"))).AGICO_LAN_HOST;
+  const config = await readFile(resolveLocal(".env")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") throw Error("找不到项目配置文件 .env，请检查工作台安装目录。");
+    throw error;
+  });
+  const host = parse(config).AGICO_LAN_HOST;
   if (!host || !/^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)[\d.]+$/.test(host))
     throw Error(".env 缺少工作台局域网地址 AGICO_LAN_HOST");
   await Promise.all([
@@ -84,6 +90,7 @@ try {
   const env = {
     ...process.env, PORT: String(port), AGICO_LAN_HOST: host, AGICO_WEB_MODE: "remote",
     AGICO_WEB_URL: origin, AGICO_RUNNER_TOKEN: token,
+    AGICO_WORKBENCH_CORE_LOCK_PORT: String(desktopCoreLockPort),
     DATABASE_URL: resolveLocal(`${deployment}/site`),
     AGICO_CORE_DB: resolveLocal("data/core-library"), AGICO_RUNNER_DIR: resolveLocal(`${deployment}/runner`),
     AGICO_RUNNER_LOCK_PORT: String(runnerPort), AGICO_RUNNER_SUPERVISOR_LOCK_PORT: String(supervisorPort),
@@ -94,7 +101,7 @@ try {
   if (!(await listening(local, supervisorPort)) && !(await listening(local, runnerPort)))
     await launch("runner", ["scripts/supervise-runner.ts"], env);
   await healthy(origin, true);
-  console.log(`工作台和执行器在线 · ${origin}`);
+  console.log(process.argv.includes("--print-origin") ? origin : `工作台和执行器在线 · ${origin}`);
 } catch (error) {
   if ((error as NodeJS.ErrnoException).code === "EADDRINUSE")
     console.error("已有工作台启动命令正在运行");
