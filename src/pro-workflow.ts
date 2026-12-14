@@ -537,9 +537,14 @@ export async function runProResearch({store,run,signal,stage,invoke,read}: {
             sites:dossier.discoveryResult?.facilities?.map(site=>site.site) ?? []})),
           remainingTarget:Math.max(1,input.target-state.confirmed),intent};
         await stage(`Pro 厂址与运营法人调查 · 第 ${checkpoint.batch} 批`);
+        const discoveryStarted = Date.now();
+        const batchGuide = checkpoint.batch === 1
+          ? "首批快速回执：最多 3 家。从可覆盖多厂的原始底表取证，优先交已查到的运营法人和厂址；约做 8–12 次网页操作后整理交卷。未到三家也可交卷并列后续方向，不等待补齐非硬条件字段。采购或用户指定的硬条件仍须保留原文核验。必需数组无发现时用空数组，保留已有可靠事实和联系方式。后续方向可包含按用户硬条件补证和丰富已收录的公司。"
+          : "后续每批最多 8 家，沿独立来源继续补漏；不要为填满批次而重复核查。";
         const prompt = `${instructions.join("\n\n")}
 
-按以上 Pro 原生方法使用公开网页研究。产品工作台负责存档和生成原有格式 Excel，本次只交结构化回执，禁止写文件、发邮件、登录或使用非授权工具。目标按运营法人去重，同一企业多个物理厂址写进同一 companies 条目的 sites，不把集团、品牌、土地业主或承包商当运营人。先用覆盖多家厂址的权威底表，再沿独立行业和监管来源补漏。每批优先交付最多 8 个新运营主体及其去重厂址；如果本次用户仅要名单，不额外查人员。若要调查，把已经查到的主体、规模、经营、项目设备和具名工作联系在同一批交卷，避免另起通用工作流。采购为硬条件时保留原文和响应窗口，宁可待核。
+按以上 Pro 原生方法使用公开网页研究。产品工作台负责存档和生成原有格式 Excel，本次只交结构化回执，禁止写文件、发邮件、登录或使用非授权工具。目标按运营法人去重，同一企业多个物理厂址写进同一 companies 条目的 sites，不把集团、品牌、土地业主或承包商当运营人。先用覆盖多家厂址的权威底表，再沿独立行业和监管来源补漏。${batchGuide}
+如果本次用户仅要名单，不额外查人员。若要调查，把已经查到的主体、规模、经营、项目设备和具名工作联系在同一批交卷，避免另起通用工作流。采购为硬条件时保留原文和响应窗口，宁可待核。
 保留运营法人、物理站名、实际生产动作与日期的可定位原文，尽量同一连续引文，分栏公告填写同一段中厂址的 operatorQuote。设计能力、认证、建设许可、计划或纯转运不是在产。有明确停产、新旧经营者或证据冲突时写对应范围。字段必须有直接公开网址和原文，未知填空；无网址的资料不作为事实。现任本人联系、企业通用与集团转接分别填写，电话号码未实拨。登记号或集团名称只有确有证据才填。仍开放的设备采购或明确已批准的具体投资，分别填写 projects，保留同主体、厂址、设备、日期和买方证据。企业类型及地区需符合输入，跳过已核厂址；已有运营法人另有新厂址证据时可复用该法人、只交新增厂址，不用重新调查整家。coverage 写真实来源范围及未核原因，nextDirections 只列实际独立、尚未搜过的有效公开来源方向。按回执字段逐项交。
 ${JSON.stringify(scope)}`;
         const dropped: {where:string;index:number}[] = [];
@@ -561,7 +566,7 @@ ${JSON.stringify(scope)}`;
             await store.event(id,"pro_batch_receipt_recovered","接续已保存的企业回执，未重复启动检索",{batch:checkpoint.batch});
           } else {
             checkpoint.receipt = await invoke(prompt + "\n" + receiptInstructions,proRequestSchema,signal,(kind,message,payload)=>store.event(id,kind,message,payload),
-              {runId:id,thread:null,requireSearch:true,repairOutput:value=>repairProReceipt(value,(where,index)=>dropped.push({where,index}),true),observeOutput});
+              {runId:id,thread:null,requireSearch:true,publicDiscoverySearch:true,repairOutput:value=>repairProReceipt(value,(where,index)=>dropped.push({where,index}),true),observeOutput});
           }
         } catch (error) {
           if (!(error instanceof SearchLimitError)) throw error;
@@ -577,13 +582,15 @@ ${JSON.stringify(scope)}`;
         await store.db.query("UPDATE pro_batch_receipts SET companies=$3 WHERE run_id=$1 AND batch=$2",
           [id,checkpoint.batch,JSON.stringify(checkpoint.receipt.companies)]);
         await store.event(id,"pro_batch_receipt_parsed","结构化回执已解析，等待逐企核验",
-          {batch:checkpoint.batch,companies:checkpoint.receipt.companies.length,droppedRows:dropped.length,limited:!!checkpoint.receiptLimited});
+          {batch:checkpoint.batch,companies:checkpoint.receipt.companies.length,droppedRows:dropped.length,limited:!!checkpoint.receiptLimited,discoveryMs:Date.now()-discoveryStarted});
         await save();
       }
       const receipt = checkpoint.receipt;
       const known = new Map(state.cards.map(card=>[card.id,card.dossier]));
       await stage(`Pro 原文核验与档案写回 · 第 ${checkpoint.batch} 批`);
+      const verificationStarted = Date.now();
       const prefetch = createProPrefetch(read,signal,pages);
+      let publishedFirstVerified = false;
       for (let index = checkpoint.done; index < receipt.companies.length; index++) {
         const item = receipt.companies[index];
         if (!timedOut(signal)) signal.throwIfAborted();
@@ -594,6 +601,10 @@ ${JSON.stringify(scope)}`;
           item.company_id = result.companyId;
           await store.db.query("UPDATE pro_batch_receipts SET companies=$3, verification=verification || $4::jsonb WHERE run_id=$1 AND batch=$2",
             [id,checkpoint.batch,JSON.stringify(receipt.companies),JSON.stringify({[result.companyId]:result.audit})]);
+          if (!publishedFirstVerified && !signal.aborted && receipt.companies.length > 1) {
+            await updateProgress();
+            publishedFirstVerified = true;
+          }
         }
         if (!timedOut(signal)) {
           checkpoint.done++;
@@ -605,6 +616,8 @@ ${JSON.stringify(scope)}`;
           {batch:checkpoint.batch,verifiedRows:checkpoint.done,returned:receipt.companies.length});
         signal.throwIfAborted();
       }
+      await store.event(id,"pro_batch_verified","本批原文核验完成",
+        {batch:checkpoint.batch,companies:receipt.companies.length,verificationMs:Date.now()-verificationStarted});
       checkpoint.coverage = [...new Set([...checkpoint.coverage,...coverageSources([receipt.coverage]),...receipt.companies.flatMap(item=>
         [...item.sites,...item.facts,...structuredFields(item),...item.projects].map(entry=>origin(entry.sourceUrl)).concat(proChannelSources(item)).filter(Boolean))])];
       const seenDirections = new Set([...checkpoint.tried,...checkpoint.remaining.map(normalized)]);

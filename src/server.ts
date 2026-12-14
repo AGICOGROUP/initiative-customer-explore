@@ -173,6 +173,15 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   const url = new URL(req.url || "/", address);
+  // Keep previously shared run links and the explicit archive entry on the classic service.
+  if (port === 3115 && req.method === "GET" && url.pathname === "/" && !url.search) {
+    try {
+      const health=await fetch("http://127.0.0.1:3116/api/health",{signal:AbortSignal.timeout(1200)});
+      if(health.ok && (await health.json()).engine === "global-customer-explore"){
+        res.writeHead(302,{Location:`http://${host}:3116/`,"Cache-Control":"no-store"});res.end();return;
+      }
+    }catch { /* The archive remains available when the new website is offline. */ }
+  }
   if (!url.pathname.startsWith("/api/")) return handle(req, res);
   const send = (data: unknown, status = 200) => {
     res.writeHead(status, {

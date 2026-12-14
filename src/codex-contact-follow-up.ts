@@ -235,7 +235,9 @@ async function runCodex(prompt:string, company:string, signal:AbortSignal,
     await reporting;
   }
 }
-export function codexContactReferenceUrls(sources: PublicPage[], website: string, attempted: string[]) {
+const contactPath = /contact|commercial|sales|services?[-_]clients?/iu;
+
+export function codexContactReferenceUrls(sources: PublicPage[], website: string, attempted: string[], preferContact = false) {
   const host = hostname(website);
   const links = sources.filter(page => host && hostname(page.url) === host).flatMap(page =>
     page.links.flatMap(link => {
@@ -244,14 +246,36 @@ export function codexContactReferenceUrls(sources: PublicPage[], website: string
       const url = urlKey(target.href);
       if (!url || hostname(url) !== host) return [];
       const path = target.pathname;
-      if (/comit[eé][-_/]de[-_/]direction|executive[-_]committee|gouvernance|governance|equipe|management|leadership/iu.test(path))
+      if (/comit[eé][-_/]de[-_/]direction|executive[-_]committee|gouvernance|governance|[eé]quipe|(?:^|[/_-])team(?:$|[/_-])|management|leadership/iu.test(path))
         return [{url, priority:0}];
       if (/fiche[-_]technique|company[-_]profile|impressum|(?:mentions|informations)[-_]l[eé]gales/iu.test(path))
         return [{url, priority:1}];
-      return /nos[-_]sites|our[-_]sites|contact|commercial|sales|services?[-_]clients?/iu.test(path) ? [{url, priority:2}] : [];
+      return contactPath.test(path) || /nos[-_]sites|our[-_]sites/iu.test(path) ? [{url, priority:2}] : [];
     }));
-  return [...new Set([...links.sort((a,b) => a.priority-b.priority).map(link => link.url),...governanceReportLinks(sources).map(urlKey)])]
-    .filter(url => url && !attempted.includes(url)).slice(0,4);
+  const ranked = [...new Set([...links.sort((a,b) => a.priority-b.priority).map(link => link.url),...governanceReportLinks(sources).map(urlKey)])]
+    .filter(url => url && !attempted.includes(url));
+  const contact = preferContact && ranked.find(url=>contactPath.test(new URL(url).pathname));
+  return (contact ? [contact,...ranked.filter(url=>url!==contact)] : ranked).slice(0,4);
+}
+
+/** Independently read the verified company site and its linked contact/governance pages. */
+export async function collectKnownContactOriginals(website:string, deadline:AbortSignal,
+  read: typeof readPublic = readPublic):Promise<PublicPage[]> {
+  const url = urlKey(website);
+  if (!url || deadline.aborted) return [];
+  const signal = AbortSignal.any([deadline,AbortSignal.timeout(12_000)]);
+  const sameSiteRead = async (target:string) => {
+    const page = await (read === readPublic && /\.pdf$/iu.test(new URL(target).pathname)
+      ? readPublicGovernancePdf(target,signal) : read(target,signal));
+    if (hostname(page.url) !== hostname(target)) return;
+    return {...page,url:target};
+  };
+  let home: PublicPage | undefined;
+  try { home = await sameSiteRead(url); } catch { return []; }
+  if (!home || signal.aborted) return home ? [home] : [];
+  const links = codexContactReferenceUrls([home],url,[url],true).slice(0,3);
+  const results = await Promise.allSettled(links.map(sameSiteRead));
+  return [home,...results.flatMap(item=>item.status==="fulfilled" && item.value ? [item.value] : [])];
 }
 
 export async function researchContactsWithCodex(companyId:string,d:Dossier,_missing:string[],deadline:AbortSignal,
@@ -268,7 +292,12 @@ export async function researchContactsWithCodex(companyId:string,d:Dossier,_miss
     registration:registration(d),missing_fields:round?.fields??[],
     ...(fallback ? {already_tried_urls:(round?.priorUrls ?? []).slice(-24)} : {}),
     existing_named_leads:displayedKeyContacts(d).map(person=>({name:person.name,title:person.role,source_url:person.sourceUrl}))};
-  const run=await runCodex([rules,fallbackRules,"输入公司",protectResearchText(JSON.stringify(input))].filter(Boolean).join("\n\n"),d.name,
+  deadline.throwIfAborted();
+  const knownSources = !fallback && round && d.website ? await collectKnownContactOriginals(d.website,deadline) : [];
+  if (knownSources.length)
+    await round?.observe({attempted:knownSources.map(page=>page.url),read:knownSources.map(page=>page.url),searches:0,models:0},knownSources);
+  const focusedQuery = !fallback && round?.query ? "优先核实这条检索路线（按当地语言调整），并补查其余请求字段：" + protectResearchText(round.query) : "";
+  const run=await runCodex([rules,fallbackRules,focusedQuery,"输入公司",protectResearchText(JSON.stringify(input))].filter(Boolean).join("\n\n"),d.name,
     AbortSignal.any([deadline,AbortSignal.timeout(fallback ? 145_000 : contactCodexBudgetMs)]),
     round ? (searches,opened,queries)=>round.observe({opened,queries,searches,models:1}) : undefined);
   let result: ReturnType<typeof parseCodexContactReceipt> | undefined;
@@ -279,11 +308,13 @@ export async function researchContactsWithCodex(companyId:string,d:Dossier,_miss
   const proposed = [d.website,result?.website,...(result?.contacts ?? []).map(person=>person.routing?.url)].flatMap(url=>url ? [url] : []);
   const knownRoleSources = displayedKeyContacts(d).flatMap(person=>person.sourceUrl ? [person.sourceUrl] : []);
   const priorFailures = new Set((round?.priorUrls ?? []).map(urlKey).filter(url=>url && !round?.priorReadUrls?.includes(url)));
-  const cached = new Map((round?.evidence ?? []).map(page=>[urlKey(page.url),page]));
+  const cached = new Map([...(round?.evidence ?? []),...knownSources].map(page=>[urlKey(page.url),page]));
+  const knownUrls = knownSources.map(page=>page.url);
   const urls=[...new Set([...new Set(citations.map(citation=>urlKey(citation.url)).filter(Boolean))].slice(0,12)
     .concat(proposed,run.openedUrls,result?.visited_urls ?? [],round?.priorOpenedUrls ?? [],knownRoleSources).map(urlKey)
     .filter(url=>url && (!fallback || !priorFailures.has(url))))].slice(0,24);
-  await round?.observe({attempted:urls,read:[],searches:run.searches,models:1});
+  const attemptedFirstPass = [...new Set([...knownUrls,...urls])];
+  await round?.observe({attempted:attemptedFirstPass,read:knownUrls,searches:run.searches,models:1});
   const sourceFailures: {url:string;reason:string}[] = [];
   const read = async (targets: string[]) => {
     const freshTargets = targets.filter(url=>!cached.has(url));
@@ -304,18 +335,18 @@ export async function researchContactsWithCodex(companyId:string,d:Dossier,_miss
     return [...targets.flatMap(url=>cached.has(url) ? [cached.get(url)!] : []),...fresh];
   };
   const sources = await read(urls);
-  await round?.observe({attempted:urls,read:sources.map(page=>page.url),searches:run.searches,models:1},sources);
+  await round?.observe({attempted:attemptedFirstPass,read:[...new Set([...knownUrls,...sources.map(page=>page.url)])],searches:run.searches,models:1},sources);
   const brand = key(d.name).replace(/(?:\s+(?:s a|s a r l|sa|sarl|ltd|limited|inc|llc|gmbh|plc))+$/u,"");
   const ownedHosts = new Set(sources.filter(page=>brand.length>=5 &&
     page.organizations?.some(org=>[key(d.name),brand].includes(key(org.name)) &&
       hostname(org.url)===hostname(page.url))).map(page=>hostname(page.url)));
   const navigationSite = d.website || [...sources].find(page=>ownedHosts.size===1 && ownedHosts.has(hostname(page.url)))?.url ||
     result?.website || "";
-  const extras = codexContactReferenceUrls(sources, navigationSite, [...urls,...priorFailures]);
+  const extras = codexContactReferenceUrls(sources, navigationSite, [...attemptedFirstPass,...priorFailures]);
   const additional = deadline.aborted ? [] : await read(extras);
-  const originals = [...sources,...additional];
+  const originals = [...new Map([...knownSources,...sources,...additional].map(page=>[urlKey(page.url),page])).values()];
   const pages = originals.flatMap(page => [page,...appointmentPages(page,d.name)]);
-  const attempted = [...urls,...extras];
+  const attempted = [...attemptedFirstPass,...extras];
   await round?.observe({attempted,read:originals.map(page=>page.url),searches:run.searches,models:1},pages);
   if (!result) throw new FollowUpError("[response-schema] " + protocolError);
   const sourceRejections: NonNullable<CodexContactReceipt["sourceRejections"]> = {};
@@ -327,7 +358,7 @@ export async function researchContactsWithCodex(companyId:string,d:Dossier,_miss
     warnings:run.linkedinQueries.length ? undefined : ["公开人员来源的规定检索步骤尚未完成"],
     transport:{protocol:"company-array-v1",companyResults:1,topLevel:"array",responseSha256:sha(run.raw),
       templateSha256:sha(rules),skill:"key-role-explore",model:contactCodexModel,modelCalls:1,gapCount:result.gaps.length,
-      executor:"codex",rawProposals,sourceReads:originals.filter(page=>!cached.has(urlKey(page.url))).length,sourceReadFailures:sourceFailures.length,
+      executor:"codex",rawProposals,sourceReads:knownSources.length+originals.filter(page=>!cached.has(urlKey(page.url))).length,sourceReadFailures:sourceFailures.length,
       sourceFailures,
       rejectedBeforeVerification:rawProposals-findings.length,linkedinSearches:run.linkedinQueries.length,linkedinQueries:run.linkedinQueries,linkedinUrls:result.visited_urls.map(urlKey).filter(url=>
         url && /(?:^|\.)linkedin\.com$/iu.test(new URL(url).hostname)).slice(0,10),

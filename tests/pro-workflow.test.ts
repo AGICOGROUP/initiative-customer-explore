@@ -75,6 +75,9 @@ test("Pro claims one research receipt, stores multiple real plants under one ope
       assert.equal(schema,proRequestSchema);
       assert.equal(options?.requireSearch,true);
       assert.equal(options?.delegateCompany,undefined);
+      assert.equal(options?.publicDiscoverySearch,true);
+      assert.match(_prompt,/首批快速回执：最多 3 家/);
+      assert.match(_prompt,/不等待补齐非硬条件字段/);
       const cite=(quote:string)=>({sourceUrl:url,quote,entityQuote:issuer,contextQuote:""});
       const envelope={companies:[{...candidate(name,"Eastport"),sites,fields,
         website:{value:exactSite,owner:name,sourceUrl:url,quote:siteProof,scope:"company"},
@@ -148,6 +151,25 @@ async function stopFixture(work:(store:Store,id:string)=>Promise<void>){
 }
 const runWith = (store:Store, invoke:typeof agent, deadline?:number) =>
   new Worker(store,null,undefined,deadline,1,invoke,undefined,fixtureReader);
+
+test("Pro reports the first saved company before the next one and keeps phase timings",async()=>{
+  await stopFixture(async(store,id)=>{
+    const names=["Alpha Cement Limited","Beta Cement Limited"];
+    const companies=names.map(name=>candidate(name,name+" site"));
+    const invoke:typeof agent=async(_prompt,schema)=>schema.parse({
+      companies,coverage:"Public register fixture",nextDirections:[],
+    });
+    await runWith(store,invoke).tick(id);
+    const events=await store.events(id) as {kind:string;payload:Record<string,unknown>|null}[];
+    const saved=events.flatMap((event,index)=>event.kind==="pro_company_saved"?[index]:[]);
+    assert.equal(saved.length,2);
+    assert.ok(events.slice(saved[0]+1,saved[1]).some(event=>event.kind==="discovery" && event.payload?.count===1));
+    assert.ok(events.some(event=>event.kind==="pro_batch_receipt_parsed" &&
+      typeof event.payload?.discoveryMs==="number" && event.payload.discoveryMs>=0));
+    assert.ok(events.some(event=>event.kind==="pro_batch_verified" &&
+      typeof event.payload?.verificationMs==="number" && event.payload.verificationMs>=0));
+  });
+});
 
 test("strict provider envelope requires the canonical company arrays and repairs historical rows",()=>{
   const wire=JSON.parse(codexOutputSchema(proRequestSchema));

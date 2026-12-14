@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>AGICO 客户研究工作台</title>
+    <link rel="stylesheet" href="/desk.css" />
+    <script defer src="/desk.js"></script><script defer src="/delivery.js"></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand"><b>AGICO<span> / RESEARCH</span></b><small>客户研究工作台</small></div>
+      <nav aria-label="工作台导航"><a href="#overview" id="nav-overview"><span>01</span>工作概览</a><a href="#create" id="nav-create"><span>02</span>发起调查</a><a href="#results" id="nav-results"><span>03</span>任务与交付</a><a href="#library" id="nav-library"><span>04</span>客户档案库</a></nav>
+      <div class="aside-foot">持久任务 · 来源可追溯<p>聚焦客户发现与深度调查</p></div>
+      <small id="project-version"></small>
+    </aside>
+    <main>
+      <header>
+        <small>AGICO INTELLIGENCE</small>
+        <strong class="overview-system-title">主动式深度客户挖掘系统</strong>
+        <h1 id="page-title">从线索，到值得开发的客户</h1>
+        <span id="health">正在连接</span>
+      </header>
+      <div role="alert" id="error" hidden></div>
+      <section id="overview" class="classic-page">
+        <div class="hero">
+          <div><small>DEEP RESEARCH / VERIFIED SOURCES</small>
+            <h2>研究每一家企业，<br>留下可核查的判断。</h2>
+            <p>按画像发现企业、追查相关业务与项目，整理联系人和开发依据。</p>
+            <a href="#create" class="classic-button">发起一轮调查 <span>↗</span></a>
+          </div>
+          <div class="hero-number"><strong id="overview-cards">—</strong><span>已保存企业档案</span></div>
+        </div>
+        <div class="metrics">
+          <div><span>累计调查任务</span><strong id="overview-total">—</strong></div>
+          <div><span>已完成调查</span><strong id="overview-done">—</strong></div>
+          <div><span>今日发起调查</span><strong id="overview-today">—</strong></div>
+          <div><span>当前运行</span><strong id="overview-active">—</strong></div>
+        </div>
+        <section class="panel"><div class="section-head"><h2>最近研究任务</h2><a href="#results">查看全部 →</a></div><div id="overview-runs"></div></section>
+        <a id="legacy" hidden>历史工作台 ↗</a>
+      </section>
+      <section id="create" class="classic-page" hidden>
+        <div class="form panel"><div class="section-head"><h2>客户画像与研究范围</h2><span class="muted">一次提交，后台持续执行</span></div><div id="native-create"></div></div>
+        <section class="record-panel" aria-labelledby="record-title">
+          <div class="record-head"><h2 id="record-title">临时任务记录</h2><button type="button" id="open-clear" disabled>清空记录</button></div>
+          <div id="record-list"><p>正在读取任务记录…</p></div>
+        </section>
+      </section>
+      <dialog id="clear-dialog" aria-labelledby="clear-title" aria-describedby="clear-description">
+        <h2 id="clear-title">确认清空全部记录？</h2>
+        <p id="clear-description">此操作会永久删除本工作台的全部任务记录、搜索记录和客户档案。清空后无法恢复。</p>
+        <p id="clear-error" role="alert" hidden></p>
+        <div class="clear-actions"><button type="button" id="clear-cancel" autofocus>取消</button><button type="button" id="clear-confirm">确认清空</button></div>
+      </dialog>
+      <section id="results" hidden>
+        <div class="bar">
+          <div class="delivery-heading">
+            <h2>任务与交付</h2>
+            <p id="task-number" hidden>任务编号 <code id="task-id"></code> <span id="task-timer" role="timer">用时 <time id="task-elapsed"></time></span></p>
+          </div>
+          <select id="history" aria-label="选择历史任务"></select>
+        </div>
+        <p id="empty" hidden>尚无新版调查记录。</p>
+        <div id="detail" hidden>
+          <div id="delivery" aria-label="任务交付结果"></div>
+          <p id="connection" role="status" hidden></p><div class="actions"><button id="cancel" hidden>取消任务</button><button id="log">执行记录</button></div><div id="logs" hidden></div>
+
+        </div>
+      </section>
+      <section id="library" hidden>
+        <h2>客户档案库</h2>
+        <form id="archive-filters" aria-label="筛选客户档案">
+          <div><label for="archive-company">品牌 / 集团 / 登记主体</label><input id="archive-company" name="name" type="search" placeholder="输入品牌、集团、登记名或登记号" maxlength="180" /></div>
+          <div><label for="archive-country">国家</label><select id="archive-country" name="country"><option value="">全部国家</option></select></div>
+          <div><label for="archive-city">城市 / 地区</label><input id="archive-city" name="city" type="search" placeholder="输入城市、地区或州" maxlength="180" /></div>
+          <div><label for="archive-industry">行业</label><select id="archive-industry" name="industry"><option value="">全部行业</option></select></div>
+          <button type="reset">清空筛选</button>
+        </form>
+        <p id="library-count" role="status"></p>
+        <div id="library-rows"></div>
+        <div class="actions archive-pages" role="group" aria-label="客户档案分页" hidden>
+          <button type="button" id="prev">上一页</button><button type="button" id="next">下一页</button>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

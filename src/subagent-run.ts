@@ -46,6 +46,7 @@ export function trackSubagent(
   ),
   expected?: { model: string; effort: string },
   filtered = false,
+  maxChildren?: number,
 ) {
   const checked = new Set<string>();
   const children = new Map<
@@ -55,6 +56,8 @@ export function trackSubagent(
       searches: number;
       result?: string;
       configurationVerified?: boolean;
+      agentId: string;
+      evidence: unknown[];
     }
   >();
   const floor = new Date(started.getTime() - 5000);
@@ -116,7 +119,7 @@ export function trackSubagent(
               link?.parent_thread_id !== parent
             )
               continue;
-            children.set(log, { read: lineEnd + 1, searches: 0 });
+            children.set(log, { read: lineEnd + 1, searches: 0, agentId: entry.id, evidence: [] });
             record("subagent", "已派发企业背调子代理", {
               parentThreadId: parent,
               agentId: entry.id,
@@ -127,7 +130,9 @@ export function trackSubagent(
           }
         }
       }
-      if (children.size > 1) throw Error("单家公司背调派发了多个子代理");
+      if (children.size > (maxChildren ?? 1)) {
+        throw Error(maxChildren ? "背调子代理数超过当前批次上限" : "单家公司背调派发了多个子代理");
+      }
       for (const [log, child] of children) {
         const bytes = await readFile(log);
         const end = bytes.lastIndexOf(10) + 1;
@@ -192,6 +197,7 @@ export function trackSubagent(
               (item.error || item.result?.isError || item.status && item.status !== "completed");
             const success = !failed;
             if (success) child.searches++;
+            if (success && maxChildren && Array.isArray(item.results)) child.evidence.push(...item.results);
             record(success ? "search" : "source_tool_error",
               success ? item.query || "子代理网页检索" : "子代理公开资料网关本次调用未完成", {
               action: publicWeb
@@ -223,6 +229,16 @@ export function trackSubagent(
       }
     },
     checkpoint: () => checkpoint,
+    completed() {
+      return [...children.values()].flatMap(child => {
+        if (!child.result || !child.searches || (expected && !child.configurationVerified)) return [];
+        try {
+          return [{ agentId: child.agentId, result: parseSubagentResult(child.result), evidence: child.evidence }];
+        } catch {
+          return [];
+        }
+      });
+    },
     result(requireSearch: boolean) {
       const [child] = children.values();
       if (!child?.result) throw Error("未收到已完成的原生背调子代理回执");

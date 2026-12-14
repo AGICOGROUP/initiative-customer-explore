@@ -32,7 +32,7 @@ test("company output is accepted only from its native child after a recorded sea
     effort: "high",
   });
   tracker.setParent("our-parent");
-  const childLog = async (id: string, parent: string) => {
+  const childLog = async (id: string, parent: string, native = false) => {
     const lines = [
       {
         type: "session_meta",
@@ -54,7 +54,10 @@ test("company output is accepted only from its native child after a recorded sea
         payload: {
           type: "item_completed",
           thread_id: id,
-          item: {
+          item: native ? {
+            type: "WebSearch",
+            results: [{ url: `https://example.test/${id}`, title: id, snippet: id }],
+          } : {
             type: "McpToolCall",
             server: "codex_apps",
             tool: "search_service.web_run",
@@ -90,6 +93,18 @@ test("company output is accepted only from its native child after a recorded sea
     assert.deepEqual(tracker.checkpoint(), { partial: "assigned-company" });
     await childLog("extra-company", "our-parent");
     await assert.rejects(tracker.poll(), /多个子代理/);
+    const batch = trackSubagent(start, () => {}, root, { model: "gpt-6.1-terra", effort: "high" }, false, 5);
+    batch.setParent("batch-parent");
+    const companies = Array.from({ length: 5 }, (_, index) => `company-${index}`);
+    await Promise.all(companies.map(id => childLog(id, "batch-parent", true)));
+    await batch.poll();
+    assert.deepEqual(batch.completed().map(child => ({
+      id: child.agentId,
+      receipt: child.result,
+      evidence: child.evidence,
+    })).sort((a, b) => a.id.localeCompare(b.id)), companies.map(id => ({
+      id, receipt: { company: id }, evidence: [{ url: `https://example.test/${id}`, title: id, snippet: id }],
+    })));
   } finally {
     const resolved = path.resolve(root);
     assert.equal(path.dirname(resolved), path.resolve(tmpdir()));

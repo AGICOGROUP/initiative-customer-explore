@@ -69,7 +69,7 @@ export function addDirectorySources(state: DirectoryState | undefined, reports: 
   return next;
 }
 
-function extract(document: Document, key: string, operatingSiteScope = false) {
+export function extractDirectoryPage(document: Document, key: string, operatingSiteScope = false) {
   const rows: DirectoryRow[] = [];
   const links: string[] = [];
   const append = (cells: string[], headers: string[] = []) => {
@@ -117,6 +117,25 @@ function extract(document: Document, key: string, operatingSiteScope = false) {
       } catch { /* A malformed metadata block is not a listing. */ }
     });
     $("script, style, template, noscript, [hidden], [aria-hidden=true]").remove();
+    // Many national directories put the operator in an expander heading and sites in its panel.
+    const addPanel = (heading:string, html:string) => {
+      const name=clean(heading); if(!name) return;
+      const panel=load(html);
+      panel("br,li,p,tr").after("\n");
+      for(const line of panel.root().text().split(/\r?\n/)){
+        const value=clean(line); if(value && value!==name) append([name,value]);
+      }
+    };
+    $("details").each((_,node)=>{
+      const box=$(node).clone(), heading=box.children("summary").first();
+      const title=heading.text(); heading.remove(); addPanel(title,box.html()||"");
+    });
+    $("button[aria-controls],button[data-bs-target],a[aria-controls]").each((_,node)=>{
+      const id=($(node).attr("aria-controls")||$(node).attr("data-bs-target")||"").replace(/^#/,"");
+      if(!id||!/^[\w:.-]+$/u.test(id))return;
+      const panel=$.root().find("[id]").filter((_,el)=>$(el).attr("id")===id).first();
+      if(panel.length) addPanel($(node).text(),panel.html()||"");
+    });
     $("table").each((_, table) => {
       let headers: string[] = [];
       $(table).find("tr").each((_, row) => {
@@ -168,7 +187,7 @@ export async function prepareDirectory(state: DirectoryState, read: DirectoryRea
     const key = pageKey(page.sourceUrl);
     try {
       const doc = await read(page.sourceUrl, signal);
-      return { page, key, doc, ...extract(doc, key, page.operatingSiteScope), reason: "" };
+      return { page, key, doc, ...extractDirectoryPage(doc, key, page.operatingSiteScope), reason: "" };
     } catch (error) {
       const message = String(error);
       return { page, key, doc: undefined, rows: [], next: [], reason:

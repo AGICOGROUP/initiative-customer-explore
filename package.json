@@ -1,11 +1,14 @@
 {
   "name": "agico-customer-research",
-  "version": "0.1.0",
+  "version": "0.3.9",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "tsx src/server.ts",
     "start": "tsx src/server.ts --production",
+    "build:delivery": "node scripts/build-delivery.mjs",
+    "start:global": "tsx global-engine/server.ts",
+    "test:global": "tsx --test global-engine/lib/*.test.ts global-engine/lib/workflow/*.test.ts global-engine/lib/mining/*.test.ts global-engine/upstream/lib/*.test.ts global-engine/upstream/lib/mining/*.test.ts global-engine/upstream/lib/workflow/*.test.ts",
     "start:workbench": "tsx scripts/start-workbench.ts",
     "build": "next build",
     "check": "tsc --noEmit",
@@ -15,8 +18,11 @@
     "runner": "tsx scripts/supervise-runner.ts"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
     "@electric-sql/pglite": "^0.5.16",
     "cheerio": "^1.2.0",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.5.2",
     "dotenv": "^18.0.10",
     "exceljs": "4.4.0",
     "next": "^16.4.6",
@@ -27,12 +33,16 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
     "playwright": "^1.65.1",
+    "postcss": "^8.5.34",
     "prettier": "^3.10.1",
+    "tailwindcss": "^4.3.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

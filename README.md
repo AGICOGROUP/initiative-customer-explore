@@ -1,5 +1,15 @@
 # AI 客户深度挖掘系统
 
+## 当前本机网页版
+
+桌面「AGICO 客户挖掘工作台」与本机 `http://127.0.0.1:3116/` 使用同一工作台。v0.3.4 的新任务在第一阶段完成公司发现、运营主体与厂址归并，保存名单后即可查看和导出。第二阶段的逐企背调和联系人补齐暂停。上游源码快照位于 `global-engine/vendor/global-customer-explore/`（提交 `89ba831514851b36bf536254df89a55b3bbdba13`）。本机发现流程位于 `global-engine/operator-discovery.ts`。`npm run build:delivery` 构建网页和工作进程加载的路由。
+
+Windows 首次部署运行 `./scripts/install-global-workbench.ps1`，它注册当前用户登录时启动的计划任务，备份原桌面快捷方式，并在健康检查通过后切换桌面入口。前台调试用 `npm run start:global`，内核回归用 `npm run test:global`。后台以当前 Windows 用户的 ChatGPT 登录会话调用本机 Codex CLI。网页搜索、名单甄别和资料提取使用 `gpt-6.2-sol`、`low` 推理强度。可用 `CODEX_EXECUTABLE` 指定 CLI 路径。局域网监听使用项目 .env 中属于本机的私有 IPv4 地址。
+
+新调查写入 `data/global-workbench/workspace.sqlite`。程序按地区、行业名录、登记与许可、厂站资料和官网并行查找企业，按任务保留来源回执。程序根据本轮联网检索定位当地行业协会、厂级清单、行业代码、许可及认证文件，读取原件并单独复查登记线索。检索动作、来源页、归并和输出截取均记入任务日志。登记记录须与厂址、认证或其他经营证据对应。各来源独立记录成功、失败、返回条数和用时。名单落库和任务结束在同一事务中完成。详细日志保留 15 天。正式 Excel 从保存的公司快照生成。历史任务保留原有结果和交付入口。
+
+## 旧工作台及历史流程
+
 网页、Windows 桌面和 CLI 的新发现任务，明确寻找水泥厂、熟料厂或水泥粉磨站时默认走项目内的 [customer-explore-pro](.agents/skills/customer-explore-pro/SKILL.md)。该目录从越南原生对照使用的冻结版导入，是维护厂址盘点和来源覆盖规则的入口。
 
 Pro 按市场和来源分批研究运营法人及其厂址。执行器独立复读原文并写回档案，工作台按经核运营法人计算目标，厂址、工作渠道、来源和缺项通过既有卡片和两表 Excel 交付，沿用企业初评口径。

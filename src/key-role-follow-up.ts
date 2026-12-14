@@ -20,7 +20,7 @@ export class KeyRoleReceiptError extends Error {
   }
 }
 const originResources = {
-  "SKILL.md": "77386d15a6b568c982a084826a4216e8d301355a18dd0513526cd65e3f3da941",
+  "SKILL.md": "8b098191db75998f7aba2415b8b29dac0d885ea89407b111a767a1592edefc64",
   "references/subagent-prompt.md": "99496a910e1c7787f822c0011fa4d8568844dbf6d10b48e7f37af061986c651a",
   "references/schema.json": "4aa515a63e560f961717ea18ccd012bafea7f6a5e41e252b030e8c6cc889778b",
 };
@@ -62,7 +62,11 @@ export const keyRoleFormat = { type: "json_schema", name: "key_role_explore_cont
 export async function loadKeyRoleSkill(deadline: AbortSignal) {
   const [source, script, originals] = await Promise.all([readFile(template), readFile(validator),
     Promise.all(Object.entries(originResources).map(async ([path, expected]) => {
-      const actual = sha256(await readFile(new URL(path, root)));
+      // Git for Windows may materialize these pinned text resources with CRLF.
+      // Keep validating the original canonical LF text, including every other byte.
+      const raw = await readFile(new URL(path, root));
+      const canonical = Buffer.from(raw.toString("utf8").replace(/\r\n/g, "\n"), "utf8");
+      const actual = sha256(canonical);
       if (actual !== expected) throw Error("key-role-explore 附件资源与固定版本不一致");
       return [path, actual];
     }))]);

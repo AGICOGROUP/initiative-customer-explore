@@ -6,6 +6,9 @@ node_modules/
 .next/
 .npm-cache/
 data/
+!global-engine/data/
+!global-engine/upstream/data/
+!global-engine/vendor/global-customer-explore/src/data/
 .env
 .env.local
 reports/private/

@@ -103,6 +103,7 @@ export async function agent<T>(
     runId?: string;
     thread?: string | null;
     requireSearch?: boolean;
+    publicDiscoverySearch?: boolean;
     projectSkill?: boolean;
     delegateCompany?: boolean;
     retainCompanyCheckpoint?: boolean;
@@ -305,7 +306,7 @@ export async function agent<T>(
               searches++;
               record("search", e.item.query || "网页搜索", e.item);
             }
-            const permittedMcp = !directoryOnly && discoveryMcpSearch(e.item, filtered, delegate, discovery);
+            const permittedMcp = !directoryOnly && discoveryMcpSearch(e.item, filtered, delegate, discovery || options.publicDiscoverySearch === true);
             if (permittedMcp) {
               if (++calls > searchLimit) {
                 stopped = new SearchLimitError(searchLimit);

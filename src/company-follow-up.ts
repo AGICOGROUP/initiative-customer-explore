@@ -12,7 +12,7 @@ import { declaredSiteOperator, operatorNoticeLinks } from "./site-operator-evide
 import { disclosedAppointmentRows, reportAppointmentPeriod, reportedAppointment } from "./governance-evidence";
 import type { FollowUpGrade } from "./company-follow-up-protocol";
 import { FollowUpError, model, type Finding, type FollowUpReceipt } from "./deepseek-follow-up";
-import { contactCodexBudgetMs, contactCodexModel, researchContactsWithCodex, type CodexContactReceipt } from "./codex-contact-follow-up";
+import { contactCodexBudgetMs, contactCodexModel, ContactExecutorUnavailable, researchContactsWithCodex, type CodexContactReceipt } from "./codex-contact-follow-up";
 
 export type FollowUpCard = { id: string; run_id: string; dossier: Dossier };
 type Accepted = Omit<Finding, "page" | "field"> & {
@@ -1082,13 +1082,15 @@ export class CompanyFollowUp {
         }
       } catch (error) {
         if (this.controller.signal.aborted) return;
-        failure = error instanceof FollowUpError ? error.message : "本轮回执未完成";
+        failure = error instanceof FollowUpError ? error.message :
+          error instanceof Error && error.name === "TimeoutError" ? "联系人调查超时" : "本轮回执未完成";
         round.status = "settled";
         round.failed = true;
         round.reason = failure;
         round.recoveryClass = /连接失败|超时|Timeout|HTTP 5[0-9]{2}/iu.test(failure) ? "transient" :
           /\[(?:provider-envelope|provider-status|provider-content|response-json|response-schema|python-validator)\]/u.test(failure) ? "protocol" : undefined;
-        if (round.recoveryClass === "protocol" || /\[source-binding\]/u.test(failure)) {
+        if (round.recoveryClass === "protocol" || round.recoveryClass === "transient" ||
+            error instanceof ContactExecutorUnavailable || /\[source-binding\]/u.test(failure)) {
           const fresh = await this.findCard(job.company_id,job.run_id);
           if (fresh && hash(fresh.dossier) === job.base_hash) {
             const evidence = localEvidence();
@@ -1096,6 +1098,11 @@ export class CompanyFollowUp {
           }
         }
         await save();
+        if (!progress.missing.length) {
+          finishSlice();
+          await save("completed");
+          return;
+        }
         if (primaryRoute) {
           console.warn("联系人执行失败",JSON.stringify({jobId:job.id,executor:"codex",reason:failure}));
           if (!fallback && (round.recoveryClass === "protocol" || round.recoveryClass === "transient")) {

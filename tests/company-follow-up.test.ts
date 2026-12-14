@@ -574,6 +574,32 @@ test("the contact job persists landed staff evidence despite a rejected model ci
   } finally { await db.close(); }
 });
 
+test("the contact job persists landed staff evidence despite an executor timeout", async () => {
+  const db = await openDB(":memory:");
+  try {
+    await migrate(db);
+    await db.query("INSERT INTO runs(id,request_key,input,status) VALUES($1,'staff-timeout-fixture','{}','completed')",[base.run_id]);
+    const card = withOffice(base);
+    const page = parsePublicHtml(website+"/team", `<title>Calibration Industries</title>
+    <p><strong>Alexis Martin</strong><br>(Plant Manager)<br>
+    <a href="mailto:alexis.martin@calibration-industries.example">alexis.martin@calibration-industries.example</a></p>`);
+    let calls = 0;
+    const queue = new CompanyFollowUp(db,async()=>card,async(_id,_d,_m,_s,_only,round)=>{
+      calls++;
+      await round!.observe({attempted:[page.url],read:[page.url],searches:1,models:1},[page]);
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    },async()=>true);
+    await queue.contactsInRun(base.run_id,[card],randomUUID());
+    await queue.tick();
+    assert.equal(calls,1);
+    const state = await queue.status(card);
+    assert.equal(state.job?.status,"completed");
+    const [projected] = customerSummaries(await queue.project([card]));
+    assert.equal(projected.contacts[0].name,"Alexis Martin");
+    assert.equal(projected.contacts[0].emails.length,1);
+  } finally { await db.close(); }
+});
+
 test("fourth route completes the same job, restarts retain prior sources, and waiting out the slice does not bill", async () => {
   const db=await openDB(":memory:");
   try {
@@ -804,4 +830,28 @@ test("contact navigation resolves relative same-site links and keeps roster and 
   assert.deepEqual(refs,["https://www.company.test/fr/comite-de-direction","https://www.company.test/fiche-technique",
     "https://www.company.test/contact-one","https://www.company.test/contact-two"]);
   assert.deepEqual(codexContactReferenceUrls([page],"https://another.test/",[]),[]);
+});
+
+test("known contact sources are bounded and reject a cross-company redirect", async () => {
+  const {collectKnownContactOriginals}=await import("../src/codex-contact-follow-up");
+  const attempted:string[]=[];
+  const home=website+"/";
+  const good=website+"/team";
+  const redirected=website+"/contact";
+  const ignored=website+"/unrelated";
+  const pages=await collectKnownContactOriginals(home,new AbortController().signal,async url=>{
+    attempted.push(url);
+    return {url:url===redirected ? "https://unrelated.example/" : url,title:"Fixture",text:"fixture",
+      links:url===home ? [good,redirected,ignored,"https://unrelated.example/contact"] : []};
+  });
+  assert.ok(attempted.includes(redirected));
+  assert.ok(!attempted.includes(ignored));
+  assert.deepEqual(pages.map(page=>page.url),[home,good]);
+  const legal = website+"/informations-legales";
+  const management = website+"/management";
+  const profile = website+"/fiche-technique";
+  const bounded=await collectKnownContactOriginals(home,new AbortController().signal,async url=>({
+    url,title:"Fixture",text:"fixture",links:url===home ? [good,management,legal,profile,redirected] : [],
+  }));
+  assert.deepEqual(bounded.map(page=>page.url),[home,redirected,good,management]);
 });
